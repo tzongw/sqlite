@@ -37,6 +37,11 @@ static const char zUsage[] =
   "   -v              Verbose.  Multiple v's for increasing output\n"
   "   --version       Show detailed version information\n"
   "   --wal-only      Do not sync unless both databases are in WAL mode\n"
+  "   --watch SECONDS Continuously replicate ORIGIN into REPLICA.  After the\n"
+  "                   initial full sync, only pages changed by new commits\n"
+  "                   are transferred, by tailing the ORIGIN WAL file.\n"
+  "                   Both databases must be in WAL mode.  REPLICA stays\n"
+  "                   readable throughout; each round commits atomically.\n"
 ;
 
 typedef unsigned char u8;
@@ -63,6 +68,9 @@ struct SQLiteRsync {
   u8 iProtocol;            /* Protocol version number */
   u8 wrongEncoding;        /* ATTACH failed due to wrong encoding */
   u8 bWalOnly;             /* Require WAL mode */
+  u8 bWatch;               /* True for continuous replication (--watch) */
+  int watchMs;             /* Poll interval in milliseconds (--watch) */
+  u8 bStop;                /* SIGINT/SIGTERM received.  Stop watching. */
   sqlite3_uint64 nOut;     /* Bytes transmitted */
   sqlite3_uint64 nIn;      /* Bytes received */
   unsigned int nPage;      /* Total number of pages in the database */
@@ -75,7 +83,7 @@ struct SQLiteRsync {
 /* The version number of the protocol.  Sent in the *_BEGIN message
 ** to verify that both sides speak the same dialect.
 */
-#define PROTOCOL_VERSION  2
+#define PROTOCOL_VERSION  3
 
 
 /* Magic numbers to identify particular messages sent over the wire.
@@ -90,6 +98,8 @@ struct SQLiteRsync {
 /**** Added in protocol version 2 ****/
 #define ORIGIN_DETAIL   0x47     /* Request finer-grain hash info */
 #define ORIGIN_READY    0x48     /* Ready for next round of hash exchanges */
+/**** Added in protocol version 3 (--watch mode) ****/
+#define ORIGIN_RESYNC   0x49     /* Discard state. Restart full hash sync */
 
 /**** Baseline: protocol version 1 ****/
 #define REPLICA_BEGIN   0x61     /* Welcome message */
@@ -338,6 +348,35 @@ static void pclose2(FILE *pIn, FILE *pOut, int childPid){
 /*****************************************************************************
 ** End of the popen2() implementation copied from Fossil *********************
 *****************************************************************************/
+
+/* Flag set by SIGINT/SIGTERM so that --watch loops can exit cleanly.
+*/
+static volatile sig_atomic_t rsyncStopFlag = 0;
+static void rsyncStopSignal(int sig){
+  (void)sig;
+  rsyncStopFlag = 1;
+}
+static void rsyncInstallSignalHandlers(void){
+#ifndef _WIN32
+  signal(SIGINT, rsyncStopSignal);
+  signal(SIGTERM, rsyncStopSignal);
+#endif
+}
+
+/* Sleep for nMs milliseconds, in slices so that SIGINT/SIGTERM are
+** noticed promptly.
+*/
+static void rsyncSleep(int nMs){
+  while( nMs>0 && !rsyncStopFlag ){
+    int n = nMs>100 ? 100 : nMs;
+#ifdef _WIN32
+    Sleep(n);
+#else
+    usleep(n*1000);
+#endif
+    nMs -= n;
+  }
+}
 
 /*****************************************************************************
 ** Beginning of the append_escaped_arg() routine, adapted from the Fossil   **
@@ -1299,6 +1338,272 @@ static void closeDb(SQLiteRsync *p){
   }
 }
 
+/*****************************************************************************
+** WAL tailing support for --watch mode (protocol version 3) *****************
+*****************************************************************************/
+
+/* State used by the origin to tail the WAL file of the source database.
+** After each full sync round, only frames appended to the WAL since the
+** previous round are read, so that the cost of each incremental round is
+** proportional to the number of pages changed, not the database size.
+*/
+typedef struct WalTail WalTail;
+struct WalTail {
+  char *zWal;          /* Pathname of the "-wal" file */
+  FILE *pWal;          /* Open WAL file, or NULL */
+  u64 iNext;           /* File offset just after the last consumed commit */
+  unsigned int salt1;  /* WAL header salt-1 of the current WAL generation */
+  unsigned int salt2;  /* WAL header salt-2 of the current WAL generation */
+  unsigned int s1, s2; /* Running checksum at offset iNext */
+};
+
+/* Read a big-endian 32-bit integer out of a byte buffer. */
+static unsigned int walGetU32(const unsigned char *a){
+  return ((unsigned int)a[0]<<24) | ((unsigned int)a[1]<<16)
+       | ((unsigned int)a[2]<<8) | (unsigned int)a[3];
+}
+
+/* Current size of an open file. */
+static u64 walFileSize(FILE *f){
+  u64 sz = 0;
+  /* For a read stream, fflush() discards buffered input so that the
+  ** SEEK_END below observes the current on-disk file size rather than
+  ** a size cached when the buffer was last filled. */
+  fflush(f);
+  if( fseek(f, 0, SEEK_END)==0 ){
+#ifdef _WIN32
+    sz = (u64)_ftelli64(f);
+#else
+    sz = (u64)ftello(f);
+#endif
+  }
+  return sz;
+}
+
+/* Reset the WAL tail state. */
+static void walTailReset(WalTail *pW){
+  if( pW->pWal ){
+    fclose(pW->pWal);
+    pW->pWal = 0;
+  }
+  pW->iNext = 0;
+  pW->salt1 = pW->salt2 = 0;
+  pW->s1 = pW->s2 = 0;
+}
+
+/* Extend the running WAL checksum (s1,s2) over nByte bytes of aData.
+** nByte must be a multiple of 8.  If bBig is true, interpret each
+** 8-byte group as two big-endian 32-bit integers, otherwise as two
+** little-endian integers.  This is the checksum algorithm used by
+** the SQLite WAL format.
+*/
+static void walCksum(
+  unsigned int *pS1,
+  unsigned int *pS2,
+  const unsigned char *aData,
+  int nByte,
+  int bBig
+){
+  unsigned int s1 = *pS1, s2 = *pS2;
+  int i;
+  for(i=0; i<nByte; i+=8){
+    unsigned int x, y;
+    if( bBig ){
+      x = walGetU32(aData+i);
+      y = walGetU32(aData+i+4);
+    }else{
+      x = ((unsigned int)aData[i]) | ((unsigned int)aData[i+1]<<8)
+        | ((unsigned int)aData[i+2]<<16) | ((unsigned int)aData[i+3]<<24);
+      y = ((unsigned int)aData[i+4]) | ((unsigned int)aData[i+5]<<8)
+        | ((unsigned int)aData[i+6]<<16) | ((unsigned int)aData[i+7]<<24);
+    }
+    s1 += x + s2;
+    s2 += y + s1;
+  }
+  *pS1 = s1;
+  *pS2 = s2;
+}
+
+/* Open (or reopen) the WAL file and verify that the tail cursor at
+** pW->iNext is still valid.
+**
+** Return:
+**    0   Ready.  pW->iNext points just after the last consumed commit.
+**    1   WAL file missing or unreadable.  Caller should retry later.
+**    2   The WAL was checkpointed and reset (or restarted) since the
+**        last scan.  Incremental tailing cannot continue; a full resync
+**        is required.
+*/
+static int walTailOpen(SQLiteRsync *p, WalTail *pW, unsigned int szPg){
+  unsigned char hdr[32];
+  unsigned int salt1, salt2, szWalPg;
+  u64 szFile;
+  if( pW->pWal==0 ){
+    if( pW->zWal==0 ){
+      pW->zWal = sqlite3_mprintf("%s-wal", p->zOrigin);
+      if( pW->zWal==0 ){
+        reportError(p, "out of memory");
+        return 1;
+      }
+    }
+    pW->pWal = fopen(pW->zWal, "rb");
+    if( pW->pWal==0 ) return 1;
+  }else{
+    clearerr(pW->pWal);
+  }
+  if( fseek(pW->pWal, 0, SEEK_SET)!=0 ) return 1;
+  if( fread(hdr, 1, 32, pW->pWal)!=32 ) return 1;
+  if( (walGetU32(hdr)&0xfffffffe)!=0x377f0682 ) return 1;
+  szWalPg = walGetU32(hdr+8);
+  if( szWalPg==0 ) szWalPg = 65536;
+  if( szWalPg!=szPg ) return 2;
+  salt1 = walGetU32(hdr+16);
+  salt2 = walGetU32(hdr+20);
+  szFile = walFileSize(pW->pWal);
+  if( salt1!=pW->salt1 || salt2!=pW->salt2 ){
+    if( pW->iNext>0 ) return 2;   /* WAL generation changed: full resync */
+    /* First scan after a full sync: initialize the checksum from the
+    ** WAL header and start reading at the first frame. */
+    pW->salt1 = salt1;
+    pW->salt2 = salt2;
+    pW->s1 = pW->s2 = 0;
+    walCksum(&pW->s1, &pW->s2, hdr, 24, (hdr[3]&1)!=0);
+    pW->iNext = 32;
+  }
+  if( pW->iNext<32 || pW->iNext>szFile
+   || ((pW->iNext-32)%(szPg+24))!=0
+  ){
+    return 2;
+  }
+  return 0;
+}
+
+/* Scan WAL frames starting at pW->iNext.  For every commit found, invoke
+** xRound() with an array of page images and a parallel array of page
+** numbers for the pages changed by that commit, plus the database page
+** count after the commit.  Pages are taken directly from the WAL frames;
+** database data pages are never read.  If a page is written multiple
+** times within one commit, only the last image is delivered.
+**
+** Only frames with valid salts and a valid checksum chain are consumed.
+** A frame with a bad checksum is treated as a partial write and left
+** for a later scan.  Frames of a not-yet-committed transaction are also
+** left unconsumed: pW->iNext only advances past complete commits.
+**
+** Return 0 on success, or 2 if a full resync is required.
+*/
+static int walTailScan(
+  SQLiteRsync *p,
+  WalTail *pW,
+  unsigned int szPg,
+  void (*xRound)(SQLiteRsync*, unsigned int, const unsigned int*,
+                 const unsigned char*, unsigned int, void*),
+  void *pArg
+){
+  unsigned char *aFrame = 0;      /* One frame: 24-byte header + page */
+  unsigned char *aPending = 0;    /* Latest image of each pending page */
+  unsigned int *aPgno = 0;        /* Pgno of each pending page */
+  unsigned int nPending = 0;
+  unsigned int nAlloc = 0;
+  unsigned int s1, s2;            /* Running checksum (speculative) */
+  u64 iPos;                       /* Offset of frame being examined */
+  u64 szFile;
+  int rc = 0;
+  int bBig;
+
+  aFrame = sqlite3_malloc64( 24+(sqlite3_int64)szPg );
+  if( aFrame==0 ){
+    reportError(p, "out of memory");
+    return 2;
+  }
+  if( fseek(pW->pWal, 0, SEEK_SET)!=0
+   || fread(aFrame, 1, 4, pW->pWal)!=4
+  ){
+    rc = 2;
+    goto scan_done;
+  }
+  /* The low bit of the WAL magic number indicates big-endian checksums */
+  bBig = (aFrame[3]&1)!=0;
+  szFile = walFileSize(pW->pWal);
+  iPos = pW->iNext;
+  s1 = pW->s1;
+  s2 = pW->s2;
+  if( fseek(pW->pWal, (long)iPos, SEEK_SET)!=0 ){
+    rc = 2;
+    goto scan_done;
+  }
+  while( iPos + 24 + szPg <= szFile && p->nErr==0 && !rsyncStopFlag ){
+    unsigned int pgno, nTruncate;
+    if( fread(aFrame, 1, 24+szPg, pW->pWal)!=24+szPg ){
+      break;   /* Partial frame.  Retry on the next poll. */
+    }
+    pgno = walGetU32(aFrame);
+    nTruncate = walGetU32(aFrame+4);
+    if( walGetU32(aFrame+8)!=pW->salt1
+     || walGetU32(aFrame+12)!=pW->salt2
+    ){
+      rc = 2;
+      goto scan_done;
+    }
+    walCksum(&s1, &s2, aFrame, 8, bBig);
+    walCksum(&s1, &s2, aFrame+24, szPg, bBig);
+    if( s1!=walGetU32(aFrame+16) || s2!=walGetU32(aFrame+20) ){
+      /* Partial or corrupt frame.  Stop here; retry on the next poll. */
+      break;
+    }
+    if( pgno==0 || pgno>0xfffffffe ){
+      rc = 2;
+      goto scan_done;
+    }
+    /* Store the latest image of this page in the pending set. */
+    {
+      unsigned int j;
+      for(j=0; j<nPending; j++){
+        if( aPgno[j]==pgno ) break;
+      }
+      if( j==nPending ){
+        if( nPending>=nAlloc ){
+          unsigned int nNew = nAlloc ? nAlloc*2 : 64;
+          unsigned char *pNew = sqlite3_realloc64(aPending,
+              (sqlite3_int64)szPg*nNew);
+          unsigned int *gNew = sqlite3_realloc64(aPgno,
+              sizeof(unsigned int)*nNew);
+          if( pNew ) aPending = pNew;
+          if( gNew ) aPgno = gNew;
+          if( pNew==0 || gNew==0 ){
+            reportError(p, "out of memory");
+            rc = 2;
+            goto scan_done;
+          }
+          nAlloc = nNew;
+        }
+        aPgno[nPending] = pgno;
+        nPending++;
+      }
+      memcpy(aPending+(u64)j*szPg, aFrame+24, szPg);
+    }
+    iPos += 24 + szPg;
+    if( nTruncate>0 ){
+      /* Commit frame.  Deliver all pending pages of this commit. */
+      xRound(p, nPending, aPgno, aPending, nTruncate, pArg);
+      if( p->nErr || p->nWrErr ){
+        rc = 2;
+        goto scan_done;
+      }
+      nPending = 0;
+      pW->iNext = iPos;
+      pW->s1 = s1;
+      pW->s2 = s2;
+    }
+  }
+
+scan_done:
+  sqlite3_free(aFrame);
+  sqlite3_free(aPending);
+  sqlite3_free(aPgno);
+  return rc;
+}
+
 /*
 ** Run the origin-side protocol.
 **
@@ -1340,7 +1645,52 @@ static void closeDb(SQLiteRsync *p){
 **         This side (the origin) can now start responding with page
 **         content for pages that do not have a matching hash or with
 **         ORIGIN_DETAIL messages with requests for more detail.
+**
+** In --watch mode (protocol 3), after the initial hash-based sync round
+** completes, the origin tails its WAL file and pushes only the pages
+** changed by new commits, one atomic batch per commit.  If the WAL is
+** checkpointed and reset, an ORIGIN_RESYNC message tells the replica to
+** discard its state, and a new full hash-based round begins.
 */
+
+/* Argument to walTailScan() used by the origin watch loop: send one
+** commit's worth of changed pages to the replica, followed by
+** ORIGIN_TXN so that the replica applies them atomically.
+*/
+static void originPushRound(
+  SQLiteRsync *p,
+  unsigned int nPg,               /* Number of changed pages */
+  const unsigned int *aPgno,      /* Page numbers */
+  const unsigned char *aPending,  /* Page images, szPage bytes each */
+  unsigned int nTruncate,         /* Db page count after this commit */
+  void *pArg
+){
+  unsigned int j;
+  (void)pArg;
+  for(j=0; j<nPg && p->nErr==0 && p->nWrErr==0; j++){
+    const unsigned char *pContent = aPending + (u64)j*p->szPage;
+    writeByte(p, ORIGIN_PAGE);
+    writeUint32(p, aPgno[j]);
+    writeBytes(p, p->szPage, pContent);
+    p->nPageSent++;
+    if( p->zDebugFile ){
+      debugMessage(p, "-> ORIGIN_PAGE %u (watch)\n", aPgno[j]);
+    }
+  }
+  writeByte(p, ORIGIN_TXN);
+  writeUint32(p, nTruncate);
+  fflush(p->pOut);
+  if( p->zDebugFile ){
+    debugMessage(p, "-> ORIGIN_TXN %u (watch, %u pages)\n", nTruncate, nPg);
+  }
+  p->nPage = nTruncate;
+  p->nRound++;
+  if( p->eVerbose>=2 ){
+    infoMsg(p, "watch: synced commit, %u pages, db size %u pages",
+            nPg, nTruncate);
+  }
+}
+
 static void originSide(SQLiteRsync *p){
   int rc = 0;
   int c = 0;
@@ -1354,15 +1704,21 @@ static void originSide(SQLiteRsync *p){
   sqlite3_stmt *pCkHashN = 0;           /* Verify a multi-page hash */
   sqlite3_stmt *pInsHash = 0;           /* Record a bad hash */
   char buf[200];
+  WalTail wt;                           /* WAL tail state for --watch */
 
+  memset(&wt, 0, sizeof(wt));
   p->isReplica = 0;
   if( p->bCommCheck ){
     infoMsg(p, "origin  zOrigin=%Q zReplica=%Q isRemote=%d protocol=%d",
                p->zOrigin, p->zReplica, p->isRemote, p->iProtocol);
     writeByte(p, ORIGIN_END);
     fflush(p->pOut);
-  }else{
+  }
+
+origin_restart:
+  if( !p->bCommCheck ){
     /* Open the ORIGIN database. */
+    closeDb(p);
     rc = sqlite3_open_v2(p->zOrigin, &p->db, SQLITE_OPEN_READWRITE, 0);
     if( rc ){
       reportError(p, "cannot open origin \"%s\": %s",
@@ -1380,7 +1736,19 @@ static void originSide(SQLiteRsync *p){
     }
     runSqlReturnUInt(p, &nPage, "PRAGMA page_count");
     runSqlReturnUInt(p, &szPg, "PRAGMA page_size");
-  
+    iHash = 1;
+    nHash = 1;
+    mxHash = 0;
+    pCkHash = pCkHashN = pInsHash = 0;
+    if( p->bWatch && p->nErr==0 ){
+      /* --watch requires WAL mode on the origin so that changed pages
+      ** can be discovered by tailing the WAL file. */
+      runSqlReturnText(p, buf, "PRAGMA journal_mode");
+      if( sqlite3_stricmp(buf,"wal")!=0 ){
+        reportError(p, "--watch requires the origin to be in WAL mode");
+      }
+    }
+
     if( p->nErr==0 ){
       /* Send the ORIGIN_BEGIN message */
       writeByte(p, ORIGIN_BEGIN);
@@ -1570,7 +1938,9 @@ static void originSide(SQLiteRsync *p){
           if( p->zDebugFile ){
             debugMessage(p, "-> ORIGIN_TXN %u\n", nPage);
           }
-          writeByte(p, ORIGIN_END);
+          if( !p->bWatch || p->nErr || p->nWrErr ){
+            writeByte(p, ORIGIN_END);
+          }
         }
         fflush(p->pOut);
         break;
@@ -1581,10 +1951,53 @@ static void originSide(SQLiteRsync *p){
         break;
       }
     }
+    if( p->bWatch && p->nErr==0 && p->nWrErr==0
+     && c==REPLICA_READY && pCkHash==0 && pInsHash==0
+    ){
+      /* The initial (or resync) hash round is complete.  Enter the
+      ** incremental WAL-tailing loop. */
+      break;
+    }
+  }
+
+  if( p->bWatch && p->nErr==0 && p->nWrErr==0 && !p->bCommCheck ){
+    /* Release the read snapshot so that WAL checkpointing on the origin
+    ** is not blocked between rounds. */
+    runSql(p, "COMMIT");
+    if( p->eVerbose>=1 ){
+      infoMsg(p, "watch: initial sync complete, tailing WAL");
+    }
+    while( !rsyncStopFlag && p->nErr==0 && p->nWrErr==0 ){
+      int wrc;
+      rsyncSleep(p->watchMs);
+      if( rsyncStopFlag ) break;
+      wrc = walTailOpen(p, &wt, szPg);
+      if( wrc==1 ) continue;         /* WAL not available yet. Retry. */
+      if( wrc==0 ){
+        wrc = walTailScan(p, &wt, szPg, originPushRound, 0);
+      }
+      if( wrc==2 ){
+        /* WAL was reset or frames were missed.  Do a full resync. */
+        if( p->eVerbose>=1 ){
+          infoMsg(p, "watch: WAL reset detected, starting full resync");
+        }
+        walTailReset(&wt);
+        writeByte(p, ORIGIN_RESYNC);
+        fflush(p->pOut);
+        if( p->zDebugFile ) debugMessage(p, "-> ORIGIN_RESYNC\n");
+        if( p->nErr || p->nWrErr ) break;
+        goto origin_restart;
+      }
+    }
+    writeByte(p, ORIGIN_END);
+    fflush(p->pOut);
   }
 
   if( pCkHash ) sqlite3_finalize(pCkHash);
+  if( pCkHashN ) sqlite3_finalize(pCkHashN);
   if( pInsHash ) sqlite3_finalize(pInsHash);
+  walTailReset(&wt);
+  sqlite3_free(wt.zWal);
   closeDb(p);
 }
 
@@ -1609,12 +2022,12 @@ static void sendHashMessages(
 ){
   sqlite3_stmt *pStmt;
   pStmt = prepareStmt(p,
-    "SELECT if(npg==1,"
-    "  (SELECT hash(data) FROM sqlite_dbpage('replica') WHERE pgno=fpg),"
-    "  (WITH RECURSIVE c(n) AS"
+    "SELECT CASE WHEN npg==1 THEN"
+    "  (SELECT hash(data) FROM sqlite_dbpage('replica') WHERE pgno=fpg)"
+    " ELSE (WITH RECURSIVE c(n) AS"
     "     (SELECT fpg UNION ALL SELECT n+1 FROM c WHERE n<fpg+npg-1)"
     "   SELECT agghash(hash(data))"
-    "     FROM c CROSS JOIN sqlite_dbpage('replica') ON pgno=n)) AS hash,"
+    "     FROM c CROSS JOIN sqlite_dbpage('replica') ON pgno=n) END AS hash,"
     "  fpg,"
     "  npg"
     " FROM sendHash ORDER BY fpg"
@@ -1739,6 +2152,8 @@ static void replicaSide(SQLiteRsync *p){
   sqlite3_stmt *pIns = 0;
   unsigned int szOPage = 0;
   char eJMode = 0;               /* Journal mode prior to sync */
+  int bTxn = 0;                  /* True while a sync transaction is open */
+  int bWatchSync = 0;            /* True after first round if origin watches */
   char buf[65536];
 
   p->isReplica = 1;
@@ -1766,6 +2181,15 @@ static void replicaSide(SQLiteRsync *p){
         int rc = 0;
         u8 iProtocol;
 
+        if( bTxn ){
+          runSql(p, "ROLLBACK");
+          bTxn = 0;
+        }
+        if( pIns ){
+          sqlite3_finalize(pIns);
+          pIns = 0;
+        }
+        eJMode = 0;
         closeDb(p);
         iProtocol = readByte(p);
         szOPage = readPow2(p);
@@ -1829,9 +2253,10 @@ static void replicaSide(SQLiteRsync *p){
           runSql(p, "SELECT * FROM replica.sqlite_schema");
         }
         runSql(p, "BEGIN IMMEDIATE");
+        bTxn = 1;
         runSqlReturnText(p, buf, "PRAGMA replica.journal_mode");
         if( strcmp(buf, "wal")!=0 ){
-          if( p->bWalOnly && nRPage>0 ){
+          if( (p->bWalOnly || p->bWatch) && nRPage>0 ){
             reportError(p, "replica is not in WAL mode");
             break;
           }
@@ -1877,6 +2302,24 @@ static void replicaSide(SQLiteRsync *p){
         sendHashMessages(p, 0, 0);
         break;
       }
+      case ORIGIN_RESYNC: {
+        /* Sent by a --watch origin when its WAL was reset.  Discard
+        ** all sync state; a new ORIGIN_BEGIN will follow. */
+        if( p->zDebugFile ){
+          debugMessage(p, "<- ORIGIN_RESYNC\n");
+        }
+        if( bTxn ){
+          runSql(p, "ROLLBACK");
+          bTxn = 0;
+        }
+        if( pIns ){
+          sqlite3_finalize(pIns);
+          pIns = 0;
+        }
+        eJMode = 0;
+        closeDb(p);
+        break;
+      }
       case ORIGIN_TXN: {
         unsigned int nOPage = 0;
         readUint32(p, &nOPage);
@@ -1886,8 +2329,10 @@ static void replicaSide(SQLiteRsync *p){
         if( pIns==0 ){
           /* Nothing has changed */
           runSql(p, "COMMIT");
+          bTxn = 0;
         }else if( p->nErr ){
           runSql(p, "ROLLBACK");
+          bTxn = 0;
         }else{
           if( nOPage<0xffffffff ){
             int rc;
@@ -1903,6 +2348,7 @@ static void replicaSide(SQLiteRsync *p){
           }
           p->nPage = nOPage;
           runSql(p, "COMMIT");
+          bTxn = 0;
         }
         break;
       }
@@ -1914,6 +2360,13 @@ static void replicaSide(SQLiteRsync *p){
           debugMessage(p, "<- ORIGIN_PAGE %u\n", pgno);
         }
         if( p->nErr ) break;
+        if( !bTxn ){
+          /* First page of a new --watch incremental round.  Open a
+          ** fresh write transaction; readers continue to see the
+          ** previously committed state until ORIGIN_TXN commits. */
+          runSql(p, "BEGIN IMMEDIATE");
+          bTxn = 1;
+        }
         if( pIns==0 ){
           pIns = prepareStmt(p,
             "INSERT INTO sqlite_dbpage(pgno,data,schema)VALUES(?1,?2,'replica')"
@@ -2066,6 +2519,7 @@ int main(int argc, char const * const *argv){
   memset(&ctx, 0, sizeof(ctx));
   ctx.iProtocol = PROTOCOL_VERSION;
   sqlite3_initialize();
+  rsyncInstallSignalHandlers();
   for(i=1; i<argc; i++){
     const char *z = argv[i];
     if( z[0]=='-' && z[1]=='-' && z[2]!=0 ) z++;
@@ -2100,6 +2554,19 @@ int main(int argc, char const * const *argv){
     }
     if( strcmp(z, "-wal-only")==0 ){
       ctx.bWalOnly = 1;
+      continue;
+    }
+    if( strcmp(z, "-watch")==0 ){
+      double sec = atof(cli_opt_val);
+      if( sec<=0.0 ){
+        fprintf(stderr, "--watch requires a positive interval in seconds\n");
+        return 1;
+      }
+      ctx.bWatch = 1;
+      ctx.watchMs = (int)(sec*1000.0);
+      if( ctx.watchMs<1 ) ctx.watchMs = 1;
+      ctx.bWalOnly = 1;
+      if( ctx.iProtocol<3 ) ctx.iProtocol = 3;
       continue;
     }
     if( strcmp(z, "-version")==0 ){
@@ -2255,6 +2722,10 @@ int main(int argc, char const * const *argv){
       if( ctx.bWalOnly ){
         append_escaped_arg(pStr, "--wal-only", 0);
       }
+      if( ctx.bWatch ){
+        append_escaped_arg(pStr, "--watch", 0);
+        sqlite3_str_appendf(pStr, " %.3f", ctx.watchMs/1000.0);
+      }
       append_escaped_arg(pStr, zDiv, 1);
       append_escaped_arg(pStr, file_tail(ctx.zReplica), 1);
       if( ctx.eVerbose<2 && iRetry==0 ){
@@ -2303,6 +2774,10 @@ int main(int argc, char const * const *argv){
       if( ctx.bWalOnly ){
         append_escaped_arg(pStr, "--wal-only", 0);
       }
+      if( ctx.bWatch ){
+        append_escaped_arg(pStr, "--watch", 0);
+        sqlite3_str_appendf(pStr, " %.3f", ctx.watchMs/1000.0);
+      }
       append_escaped_arg(pStr, file_tail(ctx.zOrigin), 1);
       append_escaped_arg(pStr, zDiv, 1);
       if( ctx.eVerbose<2 && iRetry==0 ){
@@ -2338,6 +2813,10 @@ int main(int argc, char const * const *argv){
     if( zRemoteDebugFile ){
       append_escaped_arg(pStr, "--debugfile", 0);
       append_escaped_arg(pStr, zRemoteDebugFile, 1);
+    }
+    if( ctx.bWatch ){
+      append_escaped_arg(pStr, "--watch", 0);
+      sqlite3_str_appendf(pStr, " %.3f", ctx.watchMs/1000.0);
     }
     append_escaped_arg(pStr, ctx.zOrigin, 1);
     append_escaped_arg(pStr, ctx.zReplica, 1);
