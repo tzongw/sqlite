@@ -54,6 +54,8 @@ static const char zUsage[] =
   "  a full sync on connect, then receives continuous incremental updates\n"
   "  (--watch semantics).  A client that falls behind or whose state\n"
   "  cannot be verified is fully resynchronized automatically.\n"
+  "  The polling interval is set by --watch on the SERVER side (default\n"
+  "  1 second); --watch is not accepted with --client.\n"
 ;
 
 typedef unsigned char u8;
@@ -83,6 +85,10 @@ struct SQLiteRsync {
   u8 bWatch;               /* True for continuous replication (--watch) */
   int watchMs;             /* Poll interval in milliseconds (--watch) */
   u8 bStop;                /* SIGINT/SIGTERM received.  Stop watching. */
+  void *pSlot;             /* ServerThread slot, or NULL.  When set, the
+                           ** server main thread holds the WAL read pin
+                           ** and performs checkpoints; this thread only
+                           ** reports progress and obeys reset notices. */
   sqlite3_uint64 nOut;     /* Bytes transmitted */
   sqlite3_uint64 nIn;      /* Bytes received */
   unsigned int nPage;      /* Total number of pages in the database */
@@ -123,6 +129,7 @@ struct SQLiteRsync {
 /**** Added in protocol version 2 ****/
 #define REPLICA_CONFIG  0x67     /* Hash exchange configuration */
 
+
 /****************************************************************************
 ** Beginning of the popen2() implementation copied from Fossil  *************
 ****************************************************************************/
@@ -150,6 +157,8 @@ extern int _open_osfhandle(intptr_t,int);
 #include <fcntl.h>
 #include <poll.h>
 #include <errno.h>
+#include <pthread.h>
+#include <time.h>
 #endif
 
 /*
@@ -1002,10 +1011,38 @@ static void logError(SQLiteRsync *p, const char *zFormat, ...){
 ** Append text to the debugging mesage file, if an that file is
 ** specified.
 */
+#ifndef _WIN32
+static pthread_mutex_t debugMutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Timestamped event log for server/client key events.  Thread-safe.
+** Goes to stdout so it can be redirected to a log file. */
+static pthread_mutex_t logMutex = PTHREAD_MUTEX_INITIALIZER;
+static void rsyncLog(const char *zFmt, ...){
+  time_t t = time(0);
+  struct tm tmBuf;
+  char zTime[32];
+  va_list ap;
+  localtime_r(&t, &tmBuf);
+  strftime(zTime, sizeof(zTime), "%Y-%m-%d %H:%M:%S", &tmBuf);
+  pthread_mutex_lock(&logMutex);
+  fprintf(stdout, "[%s] ", zTime);
+  va_start(ap, zFmt);
+  vfprintf(stdout, zFmt, ap);
+  va_end(ap);
+  fputc('\n', stdout);
+  fflush(stdout);
+  pthread_mutex_unlock(&logMutex);
+}
+#endif
 static void debugMessage(SQLiteRsync *p, const char *zFormat, ...){
   if( p->zDebugFile ){
+#ifndef _WIN32
+    /* Server worker threads share the debug file path; serialize
+    ** opens and writes, and append rather than truncate. */
+    pthread_mutex_lock(&debugMutex);
+#endif
     if( p->pDebug==0 ){
-      p->pDebug = fopen(p->zDebugFile, "wb");
+      p->pDebug = fopen(p->zDebugFile, "ab");
     }
     if( p->pDebug ){
       va_list ap;
@@ -1014,6 +1051,9 @@ static void debugMessage(SQLiteRsync *p, const char *zFormat, ...){
       va_end(ap);
       fflush(p->pDebug);
     }
+#ifndef _WIN32
+    pthread_mutex_unlock(&debugMutex);
+#endif
   }
 }
 
@@ -1395,6 +1435,11 @@ struct WalTail {
 #define WATCH_CKPT_FRAMES  1000
 #define WATCH_CKPT_MS      60000
 
+#ifndef _WIN32
+static void childReportProgress(SQLiteRsync *p, WalTail *pW);
+static int childCheckParent(SQLiteRsync *p, WalTail *pW);
+#endif
+
 /* Read a big-endian 32-bit integer out of a byte buffer. */
 static unsigned int walGetU32(const unsigned char *a){
   return ((unsigned int)a[0]<<24) | ((unsigned int)a[1]<<16)
@@ -1514,6 +1559,47 @@ static int walTailOpen(SQLiteRsync *p, WalTail *pW, unsigned int szPg){
     return 2;
   }
   return 0;
+}
+
+/* Return the logical end-of-log offset: just after the last frame whose
+** salt matches the WAL header and whose checksum chain is valid.  After
+** a WAL reset the file is not truncated, so stale frames of older
+** generations remain physically present; the logical end is where the
+** current generation's valid frames stop.  This matches the cursor
+** semantics of walTailScan().  Returns 32 if no valid frame exists.
+*/
+static u64 walLogicalEnd(WalTail *pW, unsigned int szPg){
+  unsigned char *aFrame;
+  unsigned char hdr[32];
+  unsigned int salt1, salt2, s1, s2;
+  u64 szFile, iPos;
+  int bBig;
+  fflush(pW->pWal);
+  if( fseek(pW->pWal, 0, SEEK_SET)!=0 ) return 32;
+  if( fread(hdr, 1, 32, pW->pWal)!=32 ) return 32;
+  salt1 = walGetU32(hdr+16);
+  salt2 = walGetU32(hdr+20);
+  bBig = (hdr[3]&1)!=0;
+  s1 = s2 = 0;
+  walCksum(&s1, &s2, hdr, 24, bBig);
+  szFile = walFileSize(pW->pWal);
+  aFrame = sqlite3_malloc64( 24+(sqlite3_int64)szPg );
+  if( aFrame==0 ) return 32;
+  iPos = 32;
+  if( fseek(pW->pWal, (long)iPos, SEEK_SET)!=0 ){
+    sqlite3_free(aFrame);
+    return 32;
+  }
+  while( iPos + 24 + szPg <= szFile ){
+    if( fread(aFrame, 1, 24+szPg, pW->pWal)!=24+szPg ) break;
+    if( walGetU32(aFrame+8)!=salt1 || walGetU32(aFrame+12)!=salt2 ) break;
+    walCksum(&s1, &s2, aFrame, 8, bBig);
+    walCksum(&s1, &s2, aFrame+24, szPg, bBig);
+    if( s1!=walGetU32(aFrame+16) || s2!=walGetU32(aFrame+20) ) break;
+    iPos += 24 + szPg;
+  }
+  sqlite3_free(aFrame);
+  return iPos;
 }
 
 /* Scan WAL frames starting at pW->iNext.  For every commit found, invoke
@@ -2137,21 +2223,35 @@ origin_restart:
   }
 
   if( p->bWatch && p->nErr==0 && p->nWrErr==0 && !p->bCommCheck ){
-    /* Replace the initial-sync read snapshot with a long-lived read
-    ** transaction that pins the WAL against resets by other processes.
-    ** Also disable auto-checkpoint on this connection; checkpoints are
-    ** issued explicitly by watchCheckpoint() between rounds. */
+    /* Release the initial-sync read snapshot.  In standalone --watch
+    ** mode this process then holds its own long-lived WAL read pin and
+    ** issues its own checkpoints.  In TCP server mode (pSlot!=NULL)
+    ** the server main thread holds the single WAL read pin and
+    ** performs all checkpoints; this thread only tails the WAL file
+    ** (no lock needed: frames are self-validated by salt and checksum)
+    ** and reports its cursor via shared memory. */
     runSql(p, "COMMIT");
     runSql(p, "PRAGMA wal_autocheckpoint=0");
-    watchPinWal(p);
+    if( p->pSlot==0 ){
+      watchPinWal(p);
+    }
     wt.lastCkpt = currentTime();
-    if( p->eVerbose>=1 ){
+    if( p->pSlot ){
+      rsyncLog("worker: initial sync complete, tailing WAL");
+    }else if( p->eVerbose>=1 ){
       infoMsg(p, "watch: initial sync complete, tailing WAL");
     }
     while( !rsyncStopFlag && p->nErr==0 && p->nWrErr==0 ){
       int wrc;
       rsyncSleep(p->watchMs);
       if( rsyncStopFlag ) break;
+      if( p->pSlot ){
+        int prc = childCheckParent(p, &wt);
+        if( prc==2 ){
+          wrc = 2;
+          goto watch_resync;
+        }
+      }
       wrc = walTailOpen(p, &wt, szPg);
       if( wrc==1 ){
         /* Cannot read the WAL right now.  If the file is truly gone
@@ -2161,16 +2261,16 @@ origin_restart:
         if( access(wt.zWal, F_OK)!=0 && wt.iNext>0 ){
           walTailReset(&wt);
         }
+        childReportProgress(p, &wt);
         continue;
       }
       if( wrc==0 ){
         wrc = walTailScan(p, &wt, szPg, originPushRound, 0);
       }
-      if( wrc==0 && wt.pWal!=0 ){
-        /* Consider a self-controlled checkpoint: only when the WAL has
-        ** grown past the frame threshold or the time interval elapsed,
-        ** and only when all commits have been consumed (cursor at EOF
-        ** with no partially-written trailing frame). */
+      if( p->pSlot ){
+        childReportProgress(p, &wt);
+      }else if( wrc==0 && wt.pWal!=0 ){
+        /* Standalone mode: consider a self-controlled checkpoint. */
         u64 szFile = walFileSize(wt.pWal);
         u64 nFrame = (wt.iNext>=32) ? (wt.iNext-32)/(szPg+24) : 0;
         int bTime = nFrame>0 && (currentTime() - wt.lastCkpt)>=WATCH_CKPT_MS;
@@ -2180,18 +2280,18 @@ origin_restart:
           runSql(p, "COMMIT");          /* Release the WAL read pin */
           wrc = watchCheckpoint(p, &wt);
           if( p->nErr==0 && p->nWrErr==0 ){
-            /* Ensure a read pin is held even if watchCheckpoint took
-            ** an early-return path.  watchPinWal is idempotent-safe
-            ** only when no txn is open, so check first. */
             if( sqlite3_get_autocommit(p->db) ){
               watchPinWal(p);
             }
           }
         }
       }
+watch_resync:
       if( wrc==2 ){
         /* WAL was reset or frames were missed.  Do a full resync. */
-        if( p->eVerbose>=1 ){
+        if( p->pSlot ){
+          rsyncLog("worker: full resync triggered");
+        }else if( p->eVerbose>=1 ){
           infoMsg(p, "watch: WAL reset detected, starting full resync");
         }
         walTailReset(&wt);
@@ -2221,11 +2321,20 @@ origin_restart:
 ** Server:  sqlite3_rsync --server PORT ORIGIN
 ** Client:  sqlite3_rsync --client HOST:PORT REPLICA
 **
-** The server forks one child process per accepted connection.  Each child
-** runs the standard origin-side protocol over the socket, in --watch mode.
-** Children are fully independent: each has its own database connection,
-** WAL read pin, tail cursor, and checkpoint schedule.  A slow or dead
-** client only affects its own child.
+** The server runs one worker thread per accepted connection.  Each
+** worker runs the standard origin-side protocol over the socket, in
+** --watch mode.
+**
+** The MAIN thread holds the single WAL read pin (a long-lived read
+** transaction on the origin) and performs all checkpoints.  Workers do
+** not hold WAL read locks: they tail the WAL file directly (frames are
+** self-validated by salt and checksum) and publish their cursor position
+** in a mutex-protected shared slot after each round.  When the
+** frame/time threshold is reached and every worker cursor has caught up
+** to the end of the WAL, the main thread releases its pin, checkpoints,
+** re-pins, and publishes the new WAL salts so workers rebase their
+** cursors.  If any worker has not caught up, the reset is skipped that
+** round.
 **
 ** The client connects and runs the standard replica-side protocol over
 ** the socket.  On disconnect it exits; restarting the client performs a
@@ -2306,74 +2415,301 @@ static int tcpStreams(int fd, FILE **ppIn, FILE **ppOut){
   return 0;
 }
 
-/* SIGCHLD handler: reap terminated children so they do not accumulate
-** as zombies. */
-static void serverReapChildren(int sig){
-  (void)sig;
-  while( waitpid(-1, 0, WNOHANG)>0 ){}
+/* Shared state between the server main thread (which holds the single
+** WAL read pin and performs checkpoints) and each client worker thread.
+** All fields are protected by srvMutex.  The worker writes its cursor
+** after each scan round; the main thread reads cursors to decide when
+** a WAL reset is safe, and publishes reset notices that workers apply
+** between rounds.
+*/
+typedef struct ServerThread ServerThread;
+struct ServerThread {
+  pthread_t tid;         /* Worker thread id */
+  int cfd;               /* Client socket (owned by the worker) */
+  int inUse;             /* Slot occupied */
+  int done;              /* Worker has exited */
+  u64 iNext;             /* Worker's WAL tail cursor (0 = not tailing yet) */
+  unsigned int salt1;    /* Worker's current WAL generation */
+  unsigned int salt2;
+  int resetPending;      /* Main thread reset the WAL; worker must rebase */
+  unsigned int newSalt1; /* New generation for the rebase */
+  unsigned int newSalt2;
+  int resyncPending;     /* Worker must run a full resync */
+};
+static pthread_mutex_t srvMutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Worker: publish the WAL tail cursor to the main thread. */
+static void childReportProgress(SQLiteRsync *p, WalTail *pW){
+  ServerThread *pT = (ServerThread*)p->pSlot;
+  if( pT==0 ) return;
+  pthread_mutex_lock(&srvMutex);
+  pT->iNext = pW->iNext;
+  pT->salt1 = pW->salt1;
+  pT->salt2 = pW->salt2;
+  pthread_mutex_unlock(&srvMutex);
+}
+
+/* Worker: apply any pending notice from the main thread.  Return:
+**   0  nothing pending
+**   1  reset applied; pW rebased onto the new WAL generation
+**   2  full resync required
+*/
+static int childCheckParent(SQLiteRsync *p, WalTail *pW){
+  ServerThread *pT = (ServerThread*)p->pSlot;
+  int rc = 0;
+  if( pT==0 ) return 0;
+  pthread_mutex_lock(&srvMutex);
+  if( pT->resyncPending ){
+    pT->resyncPending = 0;
+    rc = 2;
+  }else if( pT->resetPending ){
+    pT->resetPending = 0;
+    /* Rebase the tail cursor onto the new WAL generation.  All frames
+    ** of the old generation were consumed before the main thread
+    ** performed the reset. */
+    if( pW->pWal ){
+      unsigned char hdr[32];
+      fflush(pW->pWal);
+      if( fseek(pW->pWal, 0, SEEK_SET)==0
+       && fread(hdr, 1, 32, pW->pWal)==32
+      ){
+        pW->salt1 = pT->newSalt1;
+        pW->salt2 = pT->newSalt2;
+        pW->s1 = pW->s2 = 0;
+        walCksum(&pW->s1, &pW->s2, hdr, 24, (hdr[3]&1)!=0);
+        pW->iNext = 32;
+        rc = 1;
+      }else{
+        rc = 2;
+      }
+    }else{
+      /* No WAL open yet; just adopt the new generation identity. */
+      pW->salt1 = pT->newSalt1;
+      pW->salt2 = pT->newSalt2;
+      pW->iNext = 0;
+      rc = 1;
+    }
+  }
+  pthread_mutex_unlock(&srvMutex);
+  return rc;
+}
+
+/* Argument block for a client worker thread. */
+typedef struct WorkerArg WorkerArg;
+struct WorkerArg {
+  SQLiteRsync tmpl;      /* Copy of the server template context */
+  ServerThread *pSlot;   /* Shared state slot */
+};
+
+/* Worker thread: serve one client connection using the standard
+** origin-side --watch protocol.  The WAL read pin and checkpoints are
+** owned by the main thread; this thread only tails the WAL file and
+** exchanges cursor/reset state through the shared slot.
+*/
+static void *clientWorker(void *pArg){
+  WorkerArg *pW = (WorkerArg*)pArg;
+  SQLiteRsync ctx = pW->tmpl;
+  ServerThread *pT = pW->pSlot;
+  sqlite3_free(pW);
+  ctx.pSlot = pT;
+  ctx.isRemote = 0;
+  if( tcpStreams(pT->cfd, &ctx.pIn, &ctx.pOut)==0 ){
+    originSide(&ctx);
+    if( ctx.pIn ) fclose(ctx.pIn);
+    if( ctx.pOut ) fclose(ctx.pOut);
+  }
+  pthread_mutex_lock(&srvMutex);
+  pT->done = 1;
+  pthread_mutex_unlock(&srvMutex);
+  return 0;
 }
 
 /* Run the server: accept connections on PORT and serve ORIGIN to each
-** client in a forked child running the --watch origin protocol.
+** client in a worker thread.  The main thread holds the single WAL
+** read pin and performs checkpoints when all workers have caught up.
 */
 static int runServer(SQLiteRsync *pTemplate, int port){
   int lfd;
+  SQLiteRsync p;
+  WalTail wt;
+  ServerThread aThread[64];
+  unsigned int szPg = 0;
+  sqlite3_int64 lastCkpt;
+  int i;
+
+  memset(aThread, 0, sizeof(aThread));
+  memset(&wt, 0, sizeof(wt));
+  memset(&p, 0, sizeof(p));
+  p.zOrigin = pTemplate->zOrigin;
+  p.zErrFile = pTemplate->zErrFile;
+  p.zDebugFile = pTemplate->zDebugFile;
+  p.eVerbose = pTemplate->eVerbose;
+  p.iProtocol = PROTOCOL_VERSION;
+  p.watchMs = pTemplate->watchMs;
+
   lfd = tcpListen(port);
   if( lfd<0 ) return 1;
-  signal(SIGCHLD, serverReapChildren);
   signal(SIGPIPE, SIG_IGN);
-  if( pTemplate->eVerbose>=1 ){
-    printf("server: listening on port %d, origin %s\n",
-           port, pTemplate->zOrigin);
-    fflush(stdout);
+
+  /* Open the origin and hold the single WAL read pin. */
+  if( sqlite3_open_v2(p.zOrigin, &p.db, SQLITE_OPEN_READWRITE, 0) ){
+    fprintf(stderr, "cannot open origin \"%s\"\n", p.zOrigin);
+    close(lfd);
+    return 1;
   }
+  {
+    char buf[100];
+    runSqlReturnText(&p, buf, "PRAGMA journal_mode");
+    if( sqlite3_stricmp(buf,"wal")!=0 ){
+      fprintf(stderr, "server requires the origin to be in WAL mode\n");
+      closeDb(&p);
+      close(lfd);
+      return 1;
+    }
+    runSqlReturnUInt(&p, &szPg, "PRAGMA page_size");
+  }
+  runSql(&p, "PRAGMA wal_autocheckpoint=0");
+  watchPinWal(&p);
+  lastCkpt = currentTime();
+  rsyncLog("server: listening on port %d, origin %s, interval %dms",
+           port, p.zOrigin, p.watchMs);
+
   while( !rsyncStopFlag ){
-    struct sockaddr_in peer;
-    socklen_t peerLen = sizeof(peer);
-    int cfd;
-    pid_t pid;
-    cfd = accept(lfd, (struct sockaddr*)&peer, &peerLen);
-    if( cfd<0 ){
+    struct pollfd aPoll[1];
+    int rc;
+    aPoll[0].fd = lfd;
+    aPoll[0].events = POLLIN;
+    rc = poll(aPoll, 1, p.watchMs>0 ? p.watchMs : 1000);
+    if( rc<0 ){
       if( errno==EINTR ) continue;
-      fprintf(stderr, "accept: %s\n", strerror(errno));
+      fprintf(stderr, "poll: %s\n", strerror(errno));
       break;
     }
-    pid = fork();
-    if( pid<0 ){
-      fprintf(stderr, "fork: %s\n", strerror(errno));
-      close(cfd);
-      continue;
+
+    /* Accept new connections. */
+    if( aPoll[0].revents & POLLIN ){
+      struct sockaddr_in peer;
+      socklen_t peerLen = sizeof(peer);
+      int cfd = accept(lfd, (struct sockaddr*)&peer, &peerLen);
+      if( cfd>=0 ){
+        int slot = -1;
+        WorkerArg *pArg;
+        pthread_mutex_lock(&srvMutex);
+        for(i=0; i<(int)(sizeof(aThread)/sizeof(aThread[0])); i++){
+          if( aThread[i].inUse && aThread[i].done ){
+            pthread_join(aThread[i].tid, 0);
+            aThread[i].inUse = 0;
+          }
+          if( !aThread[i].inUse && slot<0 ) slot = i;
+        }
+        pthread_mutex_unlock(&srvMutex);
+        pArg = sqlite3_malloc(sizeof(*pArg));
+        if( slot<0 || pArg==0 ){
+          fprintf(stderr, "server: cannot accept more clients\n");
+          close(cfd);
+          sqlite3_free(pArg);
+        }else{
+          memset(&aThread[slot], 0, sizeof(aThread[slot]));
+          aThread[slot].cfd = cfd;
+          aThread[slot].inUse = 1;
+          pArg->tmpl = *pTemplate;
+          pArg->pSlot = &aThread[slot];
+          if( pthread_create(&aThread[slot].tid, 0, clientWorker, pArg)!=0 ){
+            fprintf(stderr, "server: cannot create worker thread\n");
+            close(cfd);
+            aThread[slot].inUse = 0;
+            sqlite3_free(pArg);
+          }else{
+            rsyncLog("server: client connected from %s (slot %d)",
+                     inet_ntoa(peer.sin_addr), slot);
+          }
+        }
+      }
     }
-    if( pid==0 ){
-      /* Child: serve this one client, then exit. */
-      SQLiteRsync ctx = *pTemplate;
-      close(lfd);
-      signal(SIGCHLD, SIG_DFL);
-      rsyncInstallSignalHandlers();
-      rsyncStopFlag = 0;
-      if( pTemplate->eVerbose>=1 ){
-        printf("server: client connected from %s\n",
-               inet_ntoa(peer.sin_addr));
-        fflush(stdout);
+
+    /* Reap finished workers. */
+    pthread_mutex_lock(&srvMutex);
+    for(i=0; i<(int)(sizeof(aThread)/sizeof(aThread[0])); i++){
+      if( aThread[i].inUse && aThread[i].done ){
+        pthread_join(aThread[i].tid, 0);
+        aThread[i].inUse = 0;
+        rsyncLog("server: client disconnected (slot %d)", i);
       }
-      if( tcpStreams(cfd, &ctx.pIn, &ctx.pOut) ){
-        fprintf(stderr, "cannot create streams for client socket\n");
-        _exit(1);
-      }
-      ctx.isRemote = 0;   /* errors go to server stderr, not the wire */
-      originSide(&ctx);
-      if( ctx.pIn ) fclose(ctx.pIn);
-      if( ctx.pOut ) fclose(ctx.pOut);
-      if( pTemplate->eVerbose>=1 ){
-        printf("server: client %s disconnected\n", inet_ntoa(peer.sin_addr));
-        fflush(stdout);
-      }
-      _exit(ctx.nErr ? 1 : 0);
     }
-    /* Parent: the child owns the connection now. */
-    close(cfd);
+    pthread_mutex_unlock(&srvMutex);
+
+    /* Checkpoint decision: threshold reached and every live worker has
+    ** consumed the WAL to its end.  Workers still in initial sync
+    ** (iNext==0) also block the reset. */
+    {
+      u64 iEnd;
+      u64 nFrame;
+      int bTime;
+      int allCaughtUp = 1;
+      if( walTailOpen(&p, &wt, szPg)!=0 ) continue;
+      /* Use the logical end of the current WAL generation, not the
+      ** physical file size: after a reset, stale frames of older
+      ** generations remain in the file and must not be counted. */
+      iEnd = walLogicalEnd(&wt, szPg);
+      nFrame = (iEnd-32)/(szPg+24);
+      bTime = nFrame>0 && (currentTime()-lastCkpt)>=WATCH_CKPT_MS;
+      if( nFrame<WATCH_CKPT_FRAMES && !bTime ) continue;
+      pthread_mutex_lock(&srvMutex);
+      for(i=0; i<(int)(sizeof(aThread)/sizeof(aThread[0])); i++){
+        if( !aThread[i].inUse ) continue;
+        if( aThread[i].iNext!=iEnd
+         || aThread[i].salt1!=wt.salt1 || aThread[i].salt2!=wt.salt2
+        ){
+          allCaughtUp = 0;
+        }
+      }
+      pthread_mutex_unlock(&srvMutex);
+      if( !allCaughtUp ){
+        if( p.eVerbose>=2 ){
+          rsyncLog("server: checkpoint deferred, %llu frames, "
+                   "a worker has not caught up", (unsigned long long)nFrame);
+        }
+        continue;
+      }
+      /* Every worker is at the WAL end.  Reset. */
+      {
+        int crc;
+        runSql(&p, "COMMIT");
+        crc = watchCheckpoint(&p, &wt);
+        if( p.nErr==0 && sqlite3_get_autocommit(p.db) ){
+          watchPinWal(&p);
+        }
+        lastCkpt = currentTime();
+        pthread_mutex_lock(&srvMutex);
+        for(i=0; i<(int)(sizeof(aThread)/sizeof(aThread[0])); i++){
+          if( !aThread[i].inUse ) continue;
+          if( crc==0 && wt.salt1!=0 ){
+            aThread[i].newSalt1 = wt.salt1;
+            aThread[i].newSalt2 = wt.salt2;
+            aThread[i].resetPending = 1;
+          }else{
+            aThread[i].resyncPending = 1;
+          }
+        }
+        pthread_mutex_unlock(&srvMutex);
+        rsyncLog("server: checkpoint %s, %llu frames recycled",
+                 crc==0 ? "reset" : "FAILED -> full resync",
+                 (unsigned long long)nFrame);
+      }
+    }
   }
+
+  /* Shutdown: wait for workers to notice rsyncStopFlag and exit. */
+  rsyncLog("server: shutting down");
   close(lfd);
+  for(i=0; i<(int)(sizeof(aThread)/sizeof(aThread[0])); i++){
+    if( aThread[i].inUse ){
+      pthread_join(aThread[i].tid, 0);
+    }
+  }
+  walTailReset(&wt);
+  sqlite3_free(wt.zWal);
+  closeDb(&p);
   return 0;
 }
 
@@ -2392,14 +2728,13 @@ static int runClient(SQLiteRsync *p, const char *zHost, int port){
     close(fd);
     return 1;
   }
-  if( p->eVerbose>=1 ){
-    printf("client: connected to %s:%d, replica %s\n",
+  rsyncLog("client: connected to %s:%d, replica %s",
            zHost, port, p->zReplica);
-    fflush(stdout);
-  }
   replicaSide(p);
   if( p->pIn ) fclose(p->pIn);
   if( p->pOut ) fclose(p->pOut);
+  rsyncLog("client: disconnected from %s:%d (%s)",
+           zHost, port, p->nErr ? "error" : "clean");
   return p->nErr ? 1 : 0;
 }
 #endif /* !_WIN32 */
@@ -2711,6 +3046,9 @@ static void replicaSide(SQLiteRsync *p){
         if( p->zDebugFile ){
           debugMessage(p, "<- ORIGIN_RESYNC\n");
         }
+#ifndef _WIN32
+        rsyncLog("replica: full resync requested by origin");
+#endif
         if( bTxn ){
           runSql(p, "ROLLBACK");
           bTxn = 0;
@@ -2919,6 +3257,7 @@ int main(int argc, char const * const *argv){
   const char *zRemoteDebugFile = 0;
   int nServerPort = 0;
   const char *zClientAddr = 0;
+  int bWatchGiven = 0;
 
 #define cli_opt_val cmdline_option_value(argc, argv, ++i)
   memset(&ctx, 0, sizeof(ctx));
@@ -2967,6 +3306,7 @@ int main(int argc, char const * const *argv){
         fprintf(stderr, "--watch requires a positive interval in seconds\n");
         return 1;
       }
+      bWatchGiven = 1;
       ctx.bWatch = 1;
       ctx.watchMs = (int)(sec*1000.0);
       if( ctx.watchMs<1 ) ctx.watchMs = 1;
@@ -3100,6 +3440,12 @@ int main(int argc, char const * const *argv){
     char *zColon;
     int port;
     char *zHost;
+    if( bWatchGiven ){
+      fprintf(stderr,
+        "--watch has no effect with --client; the replication interval\n"
+        "is controlled by the server (use --watch on the server side)\n");
+      return 1;
+    }
     if( ctx.zReplica==0 ){
       fprintf(stderr, "--client requires a REPLICA database filename\n");
       return 1;
