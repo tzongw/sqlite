@@ -1826,7 +1826,7 @@ static void watchPinWal(SQLiteRsync *p){
 **
 ** Return 0 to continue incremental tailing, 2 to force a full resync.
 */
-static int watchCheckpoint(SQLiteRsync *p, WalTail *pW){
+static int watchCheckpoint(SQLiteRsync *p, WalTail *pW, u64 nExpected){
   unsigned int busy = 1, nLog = 0, nCkpt = 0;
   unsigned int newSalt1 = 0, newSalt2 = 0;
   unsigned int uver = 0;
@@ -1877,9 +1877,24 @@ static int watchCheckpoint(SQLiteRsync *p, WalTail *pW){
     pW->lastCkpt = currentTime();
     return 0;
   }
-  if( busy==0 && nLog==nCkpt && (unsigned int)(newSalt1 - pW->salt1)==1 ){
-    /* Exactly one reset, fully successful, issued by us after all
-    ** frames were consumed.  Continue from the new WAL generation. */
+  /* nCkpt is the CUMULATIVE backfill watermark (wal-index nBackfill),
+  ** not the count backfilled by this call alone (see wal.c: *pnCkpt =
+  ** nBackfill).  Comparing it against nExpected is valid here because
+  ** every successful reset zeroes nBackfill (walRestartHdr), so within
+  ** the current WAL generation the cumulative watermark equals the
+  ** number of frames backfilled since the generation start -- the same
+  ** basis on which nExpected (the logical frame count at decision time)
+  ** is measured.  If a new commit slipped into the unlocked window, it
+  ** raises both nLog and nBackfill above nExpected, failing this check
+  ** and forcing a full resync rather than losing the unconsumed frames.
+  */
+  if( busy==0 && nLog==nCkpt && nCkpt==nExpected
+   && (unsigned int)(newSalt1 - pW->salt1)==1
+  ){
+    /* Exactly one reset, fully successful, issued by us, and the
+    ** backfilled frame count matches the count present when the caller
+    ** verified that all consumers had caught up.  Continue from the
+    ** new WAL generation. */
     if( p->eVerbose>=2 ){
       infoMsg(p, "watch: checkpoint complete, continuing incrementally");
     }
@@ -2317,15 +2332,15 @@ origin_restart:
       if( p->pSlot ){
         childReportProgress(p, &wt);
       }else if( wrc==0 && wt.pWal!=0 ){
-        /* Standalone mode: consider a self-controlled checkpoint. */
-        u64 szFile = walFileSize(wt.pWal);
-        u64 nFrame = (wt.iNext>=32) ? (wt.iNext-32)/(szPg+24) : 0;
+        /* Standalone mode: consider a self-controlled checkpoint.
+        ** Use the logical end (current generation, commit-anchored),
+        ** not the physical file size which may include stale frames. */
+        u64 iEnd = walLogicalEnd(&wt, szPg);
+        u64 nFrame = (iEnd-32)/(szPg+24);
         int bTime = nFrame>0 && (currentTime() - wt.lastCkpt)>=WATCH_CKPT_MS;
-        if( (nFrame>=WATCH_CKPT_FRAMES || bTime)
-         && wt.iNext==szFile && ((szFile-32)%(szPg+24))==0
-        ){
+        if( (nFrame>=WATCH_CKPT_FRAMES || bTime) && wt.iNext==iEnd ){
           runSql(p, "COMMIT");          /* Release the WAL read pin */
-          wrc = watchCheckpoint(p, &wt);
+          wrc = watchCheckpoint(p, &wt, nFrame);
           if( p->nErr==0 && p->nWrErr==0 ){
             if( sqlite3_get_autocommit(p->db) ){
               watchPinWal(p);
@@ -2718,11 +2733,14 @@ static int runServer(SQLiteRsync *pTemplate, int port){
         }
         continue;
       }
-      /* Every worker is at the WAL end.  Reset. */
+      /* Every worker is at the WAL end.  Reset.  nFrame is the count
+      ** verified at decision time; watchCheckpoint requires the
+      ** backfilled count to match it, so a commit that slips into the
+      ** unlocked window forces a full resync instead of being lost. */
       {
         int crc;
         runSql(&p, "COMMIT");
-        crc = watchCheckpoint(&p, &wt);
+        crc = watchCheckpoint(&p, &wt, nFrame);
         if( p.nErr==0 && sqlite3_get_autocommit(p.db) ){
           watchPinWal(&p);
         }
