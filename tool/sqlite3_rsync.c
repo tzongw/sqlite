@@ -55,7 +55,7 @@ static const char zUsage[] =
   "  (--watch semantics).  A client that falls behind or whose state\n"
   "  cannot be verified is fully resynchronized automatically.\n"
   "  The polling interval is set by --watch on the SERVER side (default\n"
-  "  1 second); --watch is not accepted with --client.\n"
+  "  0.1 seconds); --watch is not accepted with --client.\n"
 ;
 
 typedef unsigned char u8;
@@ -1424,6 +1424,8 @@ struct WalTail {
   unsigned int salt2;  /* WAL header salt-2 of the current WAL generation */
   unsigned int s1, s2; /* Running checksum at offset iNext */
   sqlite3_int64 lastCkpt;  /* Time of last self-issued checkpoint */
+  u64 iVerified;       /* Logical-end scan cursor (main thread only) */
+  unsigned int vS1, vS2;   /* Running checksum at offset iVerified */
 };
 
 /* Checkpoint policy for --watch mode.  While watching, the origin holds
@@ -1434,6 +1436,11 @@ struct WalTail {
 */
 #define WATCH_CKPT_FRAMES  1000
 #define WATCH_CKPT_MS      60000
+
+/* Maximum number of simultaneous clients in TCP server mode. */
+#ifndef MAX_RSYNC_CLIENTS
+#define MAX_RSYNC_CLIENTS  64
+#endif
 
 #ifndef _WIN32
 static void childReportProgress(SQLiteRsync *p, WalTail *pW);
@@ -1472,6 +1479,8 @@ static void walTailReset(WalTail *pW){
   pW->iNext = 0;
   pW->salt1 = pW->salt2 = 0;
   pW->s1 = pW->s2 = 0;
+  pW->iVerified = 0;
+  pW->vS1 = pW->vS2 = 0;
 }
 
 /* Extend the running WAL checksum (s1,s2) over nByte bytes of aData.
@@ -1561,12 +1570,27 @@ static int walTailOpen(SQLiteRsync *p, WalTail *pW, unsigned int szPg){
   return 0;
 }
 
-/* Return the logical end-of-log offset: just after the last frame whose
-** salt matches the WAL header and whose checksum chain is valid.  After
-** a WAL reset the file is not truncated, so stale frames of older
+/* Return the logical end-of-log offset: just after the last COMMIT frame
+** whose salt matches the WAL header and whose checksum chain is valid.
+** After a WAL reset the file is not truncated, so stale frames of older
 ** generations remain physically present; the logical end is where the
-** current generation's valid frames stop.  This matches the cursor
-** semantics of walTailScan().  Returns 32 if no valid frame exists.
+** current generation's valid committed frames stop.
+**
+** Incremental: the cursor (iVerified) and its running checksum are
+** remembered in pW between calls, so each call only validates frames
+** appended since the previous one.  A WAL generation change (salt
+** mismatch) restarts the scan from the beginning.
+**
+** The cursor only advances past COMMIT frames, never past frames of a
+** not-yet-committed transaction.  This is essential: a transaction may
+** roll back, after which the writer overwrites its frames in place
+** (same salt).  If the cursor had advanced past those uncommitted
+** frames, the overwrite would be skipped and the checksum chain would
+** be stale.  Anchoring at commit boundaries means the overwrite region
+** is always before the cursor and gets re-read.  This matches the
+** cursor semantics of walTailScan().
+**
+** Only the main thread calls this, on its own WalTail, so no locking.
 */
 static u64 walLogicalEnd(WalTail *pW, unsigned int szPg){
   unsigned char *aFrame;
@@ -1575,31 +1599,52 @@ static u64 walLogicalEnd(WalTail *pW, unsigned int szPg){
   u64 szFile, iPos;
   int bBig;
   fflush(pW->pWal);
-  if( fseek(pW->pWal, 0, SEEK_SET)!=0 ) return 32;
-  if( fread(hdr, 1, 32, pW->pWal)!=32 ) return 32;
+  if( fseek(pW->pWal, 0, SEEK_SET)!=0 ) return pW->iVerified;
+  if( fread(hdr, 1, 32, pW->pWal)!=32 ) return pW->iVerified;
   salt1 = walGetU32(hdr+16);
   salt2 = walGetU32(hdr+20);
   bBig = (hdr[3]&1)!=0;
-  s1 = s2 = 0;
-  walCksum(&s1, &s2, hdr, 24, bBig);
   szFile = walFileSize(pW->pWal);
+  if( pW->iVerified>=32 && pW->iVerified<=szFile
+   && salt1==pW->salt1 && salt2==pW->salt2
+  ){
+    /* Continue from the last committed boundary. */
+    iPos = pW->iVerified;
+    s1 = pW->vS1;
+    s2 = pW->vS2;
+  }else{
+    /* New generation or first call: restart from the WAL header. */
+    iPos = 32;
+    s1 = s2 = 0;
+    walCksum(&s1, &s2, hdr, 24, bBig);
+    pW->iVerified = 32;
+    pW->vS1 = s1;
+    pW->vS2 = s2;
+  }
   aFrame = sqlite3_malloc64( 24+(sqlite3_int64)szPg );
-  if( aFrame==0 ) return 32;
-  iPos = 32;
+  if( aFrame==0 ) return pW->iVerified;
   if( fseek(pW->pWal, (long)iPos, SEEK_SET)!=0 ){
     sqlite3_free(aFrame);
-    return 32;
+    return pW->iVerified;
   }
   while( iPos + 24 + szPg <= szFile ){
+    unsigned int nTruncate;
     if( fread(aFrame, 1, 24+szPg, pW->pWal)!=24+szPg ) break;
     if( walGetU32(aFrame+8)!=salt1 || walGetU32(aFrame+12)!=salt2 ) break;
     walCksum(&s1, &s2, aFrame, 8, bBig);
     walCksum(&s1, &s2, aFrame+24, szPg, bBig);
     if( s1!=walGetU32(aFrame+16) || s2!=walGetU32(aFrame+20) ) break;
+    nTruncate = walGetU32(aFrame+4);
     iPos += 24 + szPg;
+    if( nTruncate>0 ){
+      /* Commit frame: safe to remember this boundary. */
+      pW->iVerified = iPos;
+      pW->vS1 = s1;
+      pW->vS2 = s2;
+    }
   }
   sqlite3_free(aFrame);
-  return iPos;
+  return pW->iVerified;
 }
 
 /* Scan WAL frames starting at pW->iNext.  For every commit found, invoke
@@ -1856,6 +1901,8 @@ static int watchCheckpoint(SQLiteRsync *p, WalTail *pW){
       pW->s1 = pW->s2 = 0;
       walCksum(&pW->s1, &pW->s2, hdr, 24, (hdr[3]&1)!=0);
       pW->iNext = 32;
+      pW->iVerified = 0;   /* logical-end scan restarts for new generation */
+      pW->vS1 = pW->vS2 = 0;
     }
     pW->lastCkpt = currentTime();
     return 0;
@@ -2532,7 +2579,7 @@ static int runServer(SQLiteRsync *pTemplate, int port){
   int lfd;
   SQLiteRsync p;
   WalTail wt;
-  ServerThread aThread[64];
+  ServerThread aThread[MAX_RSYNC_CLIENTS];
   unsigned int szPg = 0;
   sqlite3_int64 lastCkpt;
   int i;
@@ -2579,7 +2626,7 @@ static int runServer(SQLiteRsync *pTemplate, int port){
     int rc;
     aPoll[0].fd = lfd;
     aPoll[0].events = POLLIN;
-    rc = poll(aPoll, 1, p.watchMs>0 ? p.watchMs : 1000);
+    rc = poll(aPoll, 1, p.watchMs>0 ? p.watchMs : 100);
     if( rc<0 ){
       if( errno==EINTR ) continue;
       fprintf(stderr, "poll: %s\n", strerror(errno));
@@ -3430,7 +3477,7 @@ int main(int argc, char const * const *argv){
     }
     /* Server always runs the continuous replication protocol. */
     ctx.bWatch = 1;
-    if( ctx.watchMs<1 ) ctx.watchMs = 1000;
+    if( ctx.watchMs<1 ) ctx.watchMs = 100;
     ctx.bWalOnly = 1;
     if( ctx.iProtocol<3 ) ctx.iProtocol = 3;
     return runServer(&ctx, nServerPort);
