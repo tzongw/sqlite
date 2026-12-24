@@ -42,6 +42,18 @@ static const char zUsage[] =
   "                   are transferred, by tailing the ORIGIN WAL file.\n"
   "                   Both databases must be in WAL mode.  REPLICA stays\n"
   "                   readable throughout; each round commits atomically.\n"
+  "\n"
+  "TCP SERVER/CLIENT MODE (POSIX only):\n"
+  "\n"
+  "  Server (on the origin machine):\n"
+  "    sqlite3_rsync --server PORT ORIGIN\n"
+  "  Client (on each replica machine):\n"
+  "    sqlite3_rsync --client HOST:PORT REPLICA\n"
+  "\n"
+  "  The server accepts multiple simultaneous clients.  Each client does\n"
+  "  a full sync on connect, then receives continuous incremental updates\n"
+  "  (--watch semantics).  A client that falls behind or whose state\n"
+  "  cannot be verified is fully resynchronized automatically.\n"
 ;
 
 typedef unsigned char u8;
@@ -130,6 +142,14 @@ extern int _open_osfhandle(intptr_t,int);
 #include <unistd.h>
 #include <signal.h>
 #include <sys/wait.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <netdb.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <errno.h>
 #endif
 
 /*
@@ -358,8 +378,14 @@ static void rsyncStopSignal(int sig){
 }
 static void rsyncInstallSignalHandlers(void){
 #ifndef _WIN32
-  signal(SIGINT, rsyncStopSignal);
-  signal(SIGTERM, rsyncStopSignal);
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = rsyncStopSignal;
+  sigemptyset(&sa.sa_mask);
+  /* No SA_RESTART: blocking calls (accept, read) must return EINTR so
+  ** that the stop flag is noticed promptly. */
+  sigaction(SIGINT, &sa, 0);
+  sigaction(SIGTERM, &sa, 0);
 #endif
 }
 
@@ -1342,6 +1368,8 @@ static void closeDb(SQLiteRsync *p){
 ** WAL tailing support for --watch mode (protocol version 3) *****************
 *****************************************************************************/
 
+sqlite3_int64 currentTime(void);   /* Forward reference */
+
 /* State used by the origin to tail the WAL file of the source database.
 ** After each full sync round, only frames appended to the WAL since the
 ** previous round are read, so that the cost of each incremental round is
@@ -1355,7 +1383,17 @@ struct WalTail {
   unsigned int salt1;  /* WAL header salt-1 of the current WAL generation */
   unsigned int salt2;  /* WAL header salt-2 of the current WAL generation */
   unsigned int s1, s2; /* Running checksum at offset iNext */
+  sqlite3_int64 lastCkpt;  /* Time of last self-issued checkpoint */
 };
+
+/* Checkpoint policy for --watch mode.  While watching, the origin holds
+** a read transaction that pins the WAL and prevents other processes from
+** resetting it.  The origin issues its own PASSIVE checkpoint (after
+** releasing the read lock) when the WAL grows past WATCH_CKPT_FRAMES
+** frames, or every WATCH_CKPT_MS milliseconds, whichever comes first.
+*/
+#define WATCH_CKPT_FRAMES  1000
+#define WATCH_CKPT_MS      60000
 
 /* Read a big-endian 32-bit integer out of a byte buffer. */
 static unsigned int walGetU32(const unsigned char *a){
@@ -1542,8 +1580,12 @@ static int walTailScan(
     if( walGetU32(aFrame+8)!=pW->salt1
      || walGetU32(aFrame+12)!=pW->salt2
     ){
-      rc = 2;
-      goto scan_done;
+      /* Frame belongs to an older WAL generation.  A WAL reset does
+      ** not truncate the file: stale frames remain physically present
+      ** past the new logical end-of-log.  A salt mismatch therefore
+      ** marks the logical EOF, exactly as in SQLite's own WAL reader.
+      ** Stop scanning; do not treat this as an error. */
+      break;
     }
     walCksum(&s1, &s2, aFrame, 8, bBig);
     walCksum(&s1, &s2, aFrame+24, szPg, bBig);
@@ -1601,6 +1643,140 @@ scan_done:
   sqlite3_free(aFrame);
   sqlite3_free(aPending);
   sqlite3_free(aPgno);
+  return rc;
+}
+
+/* Read the salt pair out of the WAL header of the currently open WAL
+** file.  Return 0 on success, 1 if the header cannot be read.
+*/
+static int walTailReadSalt(WalTail *pW, unsigned int *pSalt1,
+                           unsigned int *pSalt2){
+  unsigned char hdr[24];
+  fflush(pW->pWal);
+  if( fseek(pW->pWal, 0, SEEK_SET)!=0 ) return 1;
+  if( fread(hdr, 1, 24, pW->pWal)!=24 ) return 1;
+  *pSalt1 = walGetU32(hdr+16);
+  *pSalt2 = walGetU32(hdr+20);
+  return 0;
+}
+
+/* Pin the WAL against resets by holding an open read transaction.
+** A reader holding any of WAL_READ_LOCK(1..4) prevents the WAL from
+** being reset (salt change) by any process.  The read of sqlite_master
+** is what actually acquires the lock; BEGIN alone does not.
+*/
+static void watchPinWal(SQLiteRsync *p){
+  unsigned int dummy = 0;
+  runSql(p, "BEGIN");
+  runSqlReturnUInt(p, &dummy, "SELECT count(*) FROM sqlite_master");
+}
+
+/* Issue a self-controlled PASSIVE checkpoint, avoiding a full resync.
+**
+** Preconditions: the read transaction has been released by the caller
+** and the WAL tail cursor has consumed all commits (iNext at EOF).
+**
+** Sequence:
+**   1. PRAGMA wal_checkpoint(PASSIVE)  -- may reset the WAL since we
+**      hold no read lock (unless other readers pin it).
+**   2. Write PRAGMA user_version back to its current value.  This
+**      appends a fresh page-1 frame so that the WAL is no longer fully
+**      backfilled, forcing the next read transaction onto a WAL read
+**      lock (1..4) instead of READ_LOCK(0) which does not prevent
+**      resets.
+**   3. Re-pin the WAL with a new read transaction.
+**   4. Verify: if the WAL header salt-1 advanced by exactly one from
+**      the value we knew, the only reset was our own checkpoint and
+**      all frames it moved were already consumed.  Reset the tail
+**      cursor to continue incrementally from the new WAL generation.
+**      Otherwise some other process reset the WAL while our read lock
+**      was released and frames may have been missed: return 2 so the
+**      caller falls back to a full resync.
+**
+** Return 0 to continue incremental tailing, 2 to force a full resync.
+*/
+static int watchCheckpoint(SQLiteRsync *p, WalTail *pW){
+  unsigned int busy = 1, nLog = 0, nCkpt = 0;
+  unsigned int newSalt1 = 0, newSalt2 = 0;
+  unsigned int uver = 0;
+  sqlite3_stmt *pStmt = 0;
+  int rc = 0;
+
+  if( pW->pWal==0 ) return 0;
+  pStmt = prepareStmt(p, "PRAGMA wal_checkpoint(PASSIVE)");
+  if( pStmt==0 ) return 2;
+  if( sqlite3_step(pStmt)==SQLITE_ROW ){
+    busy = (unsigned int)sqlite3_column_int(pStmt, 0);
+    nLog = (unsigned int)sqlite3_column_int(pStmt, 1);
+    nCkpt = (unsigned int)sqlite3_column_int(pStmt, 2);
+  }
+  sqlite3_finalize(pStmt);
+  if( p->zDebugFile ){
+    debugMessage(p, "watch: checkpoint busy=%u log=%u ckpt=%u\n",
+                 busy, nLog, nCkpt);
+  }
+
+  /* Append a dummy page-1 frame (user_version written back unchanged).
+  ** This serves two purposes:
+  **   (a) It grabs the write lock, preventing other writers from
+  **       appending-and-resetting the WAL during the unlocked window.
+  **   (b) It forces a WAL restart if our checkpoint fully backfilled
+  **       the log, giving the re-pin below a non-empty WAL to lock
+  **       onto (instead of READ_LOCK(0), which does not prevent
+  **       resets).  The restart happens at write time, before this
+  **       statement commits, so the new salt is read while we still
+  **       hold the write lock.
+  */
+  runSqlReturnUInt(p, &uver, "PRAGMA user_version");
+  runSql(p, "PRAGMA user_version=%u", uver);
+  if( p->nErr ) return 2;
+  if( walTailReadSalt(pW, &newSalt1, &newSalt2) ){
+    walTailReset(pW);
+    watchPinWal(p);
+    return 0;
+  }
+
+  /* Re-pin the WAL immediately. */
+  watchPinWal(p);
+  if( p->nErr ) return 2;
+
+  if( newSalt1==pW->salt1 && newSalt2==pW->salt2 ){
+    /* No reset happened (other readers blocked it, or WAL was empty).
+    ** The tail cursor remains valid. */
+    pW->lastCkpt = currentTime();
+    return 0;
+  }
+  if( busy==0 && nLog==nCkpt && (unsigned int)(newSalt1 - pW->salt1)==1 ){
+    /* Exactly one reset, fully successful, issued by us after all
+    ** frames were consumed.  Continue from the new WAL generation. */
+    if( p->eVerbose>=2 ){
+      infoMsg(p, "watch: checkpoint complete, continuing incrementally");
+    }
+    /* Adopt the new generation.  Initialize the running checksum from
+    ** the new WAL header and position the cursor at the first frame,
+    ** exactly as walTailOpen() does after a full sync.  All frames of
+    ** the old generation were consumed before the checkpoint, so
+    ** nothing is lost by starting over at offset 32. */
+    {
+      unsigned char hdr[32];
+      fflush(pW->pWal);
+      if( fseek(pW->pWal, 0, SEEK_SET)!=0
+       || fread(hdr, 1, 32, pW->pWal)!=32
+      ){
+        return 2;
+      }
+      pW->salt1 = newSalt1;
+      pW->salt2 = newSalt2;
+      pW->s1 = pW->s2 = 0;
+      walCksum(&pW->s1, &pW->s2, hdr, 24, (hdr[3]&1)!=0);
+      pW->iNext = 32;
+    }
+    pW->lastCkpt = currentTime();
+    return 0;
+  }
+  /* Some other process reset the WAL during the unlocked window.
+  ** Frames may have been missed.  Fall back to a full resync. */
+  rc = 2;
   return rc;
 }
 
@@ -1961,9 +2137,14 @@ origin_restart:
   }
 
   if( p->bWatch && p->nErr==0 && p->nWrErr==0 && !p->bCommCheck ){
-    /* Release the read snapshot so that WAL checkpointing on the origin
-    ** is not blocked between rounds. */
+    /* Replace the initial-sync read snapshot with a long-lived read
+    ** transaction that pins the WAL against resets by other processes.
+    ** Also disable auto-checkpoint on this connection; checkpoints are
+    ** issued explicitly by watchCheckpoint() between rounds. */
     runSql(p, "COMMIT");
+    runSql(p, "PRAGMA wal_autocheckpoint=0");
+    watchPinWal(p);
+    wt.lastCkpt = currentTime();
     if( p->eVerbose>=1 ){
       infoMsg(p, "watch: initial sync complete, tailing WAL");
     }
@@ -1972,9 +2153,41 @@ origin_restart:
       rsyncSleep(p->watchMs);
       if( rsyncStopFlag ) break;
       wrc = walTailOpen(p, &wt, szPg);
-      if( wrc==1 ) continue;         /* WAL not available yet. Retry. */
+      if( wrc==1 ){
+        /* Cannot read the WAL right now.  If the file is truly gone
+        ** (removed when the last origin connection closed), all content
+        ** is in the database file: drop the tail state and keep polling.
+        ** Otherwise (transient short read) just retry next round. */
+        if( access(wt.zWal, F_OK)!=0 && wt.iNext>0 ){
+          walTailReset(&wt);
+        }
+        continue;
+      }
       if( wrc==0 ){
         wrc = walTailScan(p, &wt, szPg, originPushRound, 0);
+      }
+      if( wrc==0 && wt.pWal!=0 ){
+        /* Consider a self-controlled checkpoint: only when the WAL has
+        ** grown past the frame threshold or the time interval elapsed,
+        ** and only when all commits have been consumed (cursor at EOF
+        ** with no partially-written trailing frame). */
+        u64 szFile = walFileSize(wt.pWal);
+        u64 nFrame = (wt.iNext>=32) ? (wt.iNext-32)/(szPg+24) : 0;
+        int bTime = nFrame>0 && (currentTime() - wt.lastCkpt)>=WATCH_CKPT_MS;
+        if( (nFrame>=WATCH_CKPT_FRAMES || bTime)
+         && wt.iNext==szFile && ((szFile-32)%(szPg+24))==0
+        ){
+          runSql(p, "COMMIT");          /* Release the WAL read pin */
+          wrc = watchCheckpoint(p, &wt);
+          if( p->nErr==0 && p->nWrErr==0 ){
+            /* Ensure a read pin is held even if watchCheckpoint took
+            ** an early-return path.  watchPinWal is idempotent-safe
+            ** only when no txn is open, so check first. */
+            if( sqlite3_get_autocommit(p->db) ){
+              watchPinWal(p);
+            }
+          }
+        }
       }
       if( wrc==2 ){
         /* WAL was reset or frames were missed.  Do a full resync. */
@@ -2000,6 +2213,196 @@ origin_restart:
   sqlite3_free(wt.zWal);
   closeDb(p);
 }
+
+#ifndef _WIN32
+/*****************************************************************************
+** TCP server/client mode *****************************************************
+**
+** Server:  sqlite3_rsync --server PORT ORIGIN
+** Client:  sqlite3_rsync --client HOST:PORT REPLICA
+**
+** The server forks one child process per accepted connection.  Each child
+** runs the standard origin-side protocol over the socket, in --watch mode.
+** Children are fully independent: each has its own database connection,
+** WAL read pin, tail cursor, and checkpoint schedule.  A slow or dead
+** client only affects its own child.
+**
+** The client connects and runs the standard replica-side protocol over
+** the socket.  On disconnect it exits; restarting the client performs a
+** fresh full sync (no resume state is kept).
+*****************************************************************************/
+
+/* Create a listening TCP socket on the given port (all interfaces).
+** Return the socket fd, or -1 on error (message printed).
+*/
+static int tcpListen(int port){
+  int fd;
+  int yes = 1;
+  struct sockaddr_in addr;
+  fd = socket(AF_INET, SOCK_STREAM, 0);
+  if( fd<0 ){
+    fprintf(stderr, "socket: %s\n", strerror(errno));
+    return -1;
+  }
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  addr.sin_port = htons((unsigned short)port);
+  if( bind(fd, (struct sockaddr*)&addr, sizeof(addr))<0 ){
+    fprintf(stderr, "bind port %d: %s\n", port, strerror(errno));
+    close(fd);
+    return -1;
+  }
+  if( listen(fd, 16)<0 ){
+    fprintf(stderr, "listen: %s\n", strerror(errno));
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+/* Connect to HOST:PORT.  Return the socket fd, or -1 on error. */
+static int tcpConnect(const char *zHost, int port){
+  int fd;
+  int yes = 1;
+  struct sockaddr_in addr;
+  struct hostent *pHost;
+  pHost = gethostbyname(zHost);
+  if( pHost==0 ){
+    fprintf(stderr, "cannot resolve host \"%s\"\n", zHost);
+    return -1;
+  }
+  fd = socket(AF_INET, SOCK_STREAM, 0);
+  if( fd<0 ){
+    fprintf(stderr, "socket: %s\n", strerror(errno));
+    return -1;
+  }
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  memcpy(&addr.sin_addr, pHost->h_addr_list[0], sizeof(addr.sin_addr));
+  addr.sin_port = htons((unsigned short)port);
+  if( connect(fd, (struct sockaddr*)&addr, sizeof(addr))<0 ){
+    fprintf(stderr, "connect to %s:%d: %s\n", zHost, port, strerror(errno));
+    close(fd);
+    return -1;
+  }
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+  return fd;
+}
+
+/* Wrap a socket fd into the FILE* streams used by the protocol code.
+** Return 0 on success. */
+static int tcpStreams(int fd, FILE **ppIn, FILE **ppOut){
+  int fd2 = dup(fd);
+  if( fd2<0 ) return 1;
+  *ppIn = fdopen(fd, "rb");
+  *ppOut = fdopen(fd2, "wb");
+  if( *ppIn==0 || *ppOut==0 ){
+    if( *ppIn ){ fclose(*ppIn); *ppIn = 0; }else{ close(fd); }
+    if( *ppOut ){ fclose(*ppOut); *ppOut = 0; }else{ close(fd2); }
+    return 1;
+  }
+  return 0;
+}
+
+/* SIGCHLD handler: reap terminated children so they do not accumulate
+** as zombies. */
+static void serverReapChildren(int sig){
+  (void)sig;
+  while( waitpid(-1, 0, WNOHANG)>0 ){}
+}
+
+/* Run the server: accept connections on PORT and serve ORIGIN to each
+** client in a forked child running the --watch origin protocol.
+*/
+static int runServer(SQLiteRsync *pTemplate, int port){
+  int lfd;
+  lfd = tcpListen(port);
+  if( lfd<0 ) return 1;
+  signal(SIGCHLD, serverReapChildren);
+  signal(SIGPIPE, SIG_IGN);
+  if( pTemplate->eVerbose>=1 ){
+    printf("server: listening on port %d, origin %s\n",
+           port, pTemplate->zOrigin);
+    fflush(stdout);
+  }
+  while( !rsyncStopFlag ){
+    struct sockaddr_in peer;
+    socklen_t peerLen = sizeof(peer);
+    int cfd;
+    pid_t pid;
+    cfd = accept(lfd, (struct sockaddr*)&peer, &peerLen);
+    if( cfd<0 ){
+      if( errno==EINTR ) continue;
+      fprintf(stderr, "accept: %s\n", strerror(errno));
+      break;
+    }
+    pid = fork();
+    if( pid<0 ){
+      fprintf(stderr, "fork: %s\n", strerror(errno));
+      close(cfd);
+      continue;
+    }
+    if( pid==0 ){
+      /* Child: serve this one client, then exit. */
+      SQLiteRsync ctx = *pTemplate;
+      close(lfd);
+      signal(SIGCHLD, SIG_DFL);
+      rsyncInstallSignalHandlers();
+      rsyncStopFlag = 0;
+      if( pTemplate->eVerbose>=1 ){
+        printf("server: client connected from %s\n",
+               inet_ntoa(peer.sin_addr));
+        fflush(stdout);
+      }
+      if( tcpStreams(cfd, &ctx.pIn, &ctx.pOut) ){
+        fprintf(stderr, "cannot create streams for client socket\n");
+        _exit(1);
+      }
+      ctx.isRemote = 0;   /* errors go to server stderr, not the wire */
+      originSide(&ctx);
+      if( ctx.pIn ) fclose(ctx.pIn);
+      if( ctx.pOut ) fclose(ctx.pOut);
+      if( pTemplate->eVerbose>=1 ){
+        printf("server: client %s disconnected\n", inet_ntoa(peer.sin_addr));
+        fflush(stdout);
+      }
+      _exit(ctx.nErr ? 1 : 0);
+    }
+    /* Parent: the child owns the connection now. */
+    close(cfd);
+  }
+  close(lfd);
+  return 0;
+}
+
+static void replicaSide(SQLiteRsync *p);   /* Forward reference */
+
+/* Run the client: connect to HOST:PORT and replicate into the local
+** REPLICA database using the standard replica-side protocol.
+*/
+static int runClient(SQLiteRsync *p, const char *zHost, int port){
+  int fd;
+  fd = tcpConnect(zHost, port);
+  if( fd<0 ) return 1;
+  signal(SIGPIPE, SIG_IGN);
+  if( tcpStreams(fd, &p->pIn, &p->pOut) ){
+    fprintf(stderr, "cannot create streams for socket\n");
+    close(fd);
+    return 1;
+  }
+  if( p->eVerbose>=1 ){
+    printf("client: connected to %s:%d, replica %s\n",
+           zHost, port, p->zReplica);
+    fflush(stdout);
+  }
+  replicaSide(p);
+  if( p->pIn ) fclose(p->pIn);
+  if( p->pOut ) fclose(p->pOut);
+  return p->nErr ? 1 : 0;
+}
+#endif /* !_WIN32 */
 
 /*
 ** Send a REPLICA_HASH message for each entry in the sendHash table.
@@ -2514,6 +2917,8 @@ int main(int argc, char const * const *argv){
   sqlite3_int64 tmElapse;
   const char *zRemoteErrFile = 0;
   const char *zRemoteDebugFile = 0;
+  int nServerPort = 0;
+  const char *zClientAddr = 0;
 
 #define cli_opt_val cmdline_option_value(argc, argv, ++i)
   memset(&ctx, 0, sizeof(ctx));
@@ -2567,6 +2972,18 @@ int main(int argc, char const * const *argv){
       if( ctx.watchMs<1 ) ctx.watchMs = 1;
       ctx.bWalOnly = 1;
       if( ctx.iProtocol<3 ) ctx.iProtocol = 3;
+      continue;
+    }
+    if( strcmp(z, "-server")==0 ){
+      nServerPort = atoi(cli_opt_val);
+      if( nServerPort<=0 || nServerPort>65535 ){
+        fprintf(stderr, "--server requires a valid port number\n");
+        return 1;
+      }
+      continue;
+    }
+    if( strcmp(z, "-client")==0 ){
+      zClientAddr = cli_opt_val;
       continue;
     }
     if( strcmp(z, "-version")==0 ){
@@ -2640,7 +3057,10 @@ int main(int argc, char const * const *argv){
          "unknown option: \"%s\". Use --help for more detail.\n", z);
       return 1;
     }
-    if( ctx.zOrigin==0 ){
+    if( zClientAddr && ctx.zReplica==0 ){
+      /* In --client mode the single positional argument is the REPLICA */
+      ctx.zReplica = z;
+    }else if( ctx.zOrigin==0 ){
       ctx.zOrigin = z;
     }else if( ctx.zReplica==0 ){
       ctx.zReplica = z;
@@ -2649,6 +3069,66 @@ int main(int argc, char const * const *argv){
       return 1;
     }
   }
+#ifndef _WIN32
+  if( nServerPort>0 && zClientAddr ){
+    fprintf(stderr, "--server and --client are mutually exclusive\n");
+    return 1;
+  }
+  if( nServerPort>0 ){
+    /* TCP server mode: sqlite3_rsync --server PORT ORIGIN */
+    if( ctx.zOrigin==0 ){
+      fprintf(stderr, "--server requires an ORIGIN database filename\n");
+      return 1;
+    }
+    if( ctx.zReplica ){
+      fprintf(stderr, "--server takes only an ORIGIN database filename\n");
+      return 1;
+    }
+    if( hostSeparator(ctx.zOrigin) ){
+      fprintf(stderr, "--server ORIGIN must be a local database\n");
+      return 1;
+    }
+    /* Server always runs the continuous replication protocol. */
+    ctx.bWatch = 1;
+    if( ctx.watchMs<1 ) ctx.watchMs = 1000;
+    ctx.bWalOnly = 1;
+    if( ctx.iProtocol<3 ) ctx.iProtocol = 3;
+    return runServer(&ctx, nServerPort);
+  }
+  if( zClientAddr ){
+    /* TCP client mode: sqlite3_rsync --client HOST:PORT REPLICA */
+    char *zColon;
+    int port;
+    char *zHost;
+    if( ctx.zReplica==0 ){
+      fprintf(stderr, "--client requires a REPLICA database filename\n");
+      return 1;
+    }
+    if( ctx.zOrigin ){
+      fprintf(stderr, "--client takes only a REPLICA database filename\n");
+      return 1;
+    }
+    zColon = strrchr(zClientAddr, ':');
+    if( zColon==0 || zColon==zClientAddr ){
+      fprintf(stderr, "--client requires HOST:PORT\n");
+      return 1;
+    }
+    port = atoi(zColon+1);
+    if( port<=0 || port>65535 ){
+      fprintf(stderr, "invalid port in \"%s\"\n", zClientAddr);
+      return 1;
+    }
+    zHost = sqlite3_mprintf("%.*s", (int)(zColon-zClientAddr), zClientAddr);
+    if( zHost==0 ) return 1;
+    ctx.zOrigin = zHost;   /* informational only */
+    ctx.bWatch = 1;
+    ctx.bWalOnly = 1;
+    if( ctx.iProtocol<3 ) ctx.iProtocol = 3;
+    i = runClient(&ctx, zHost, port);
+    sqlite3_free(zHost);
+    return i;
+  }
+#endif /* !_WIN32 */
   if( ctx.zOrigin==0 ){
     fprintf(stderr, "missing ORIGIN database filename\n");
     return 1;
