@@ -1831,17 +1831,6 @@ static int walFileSalt(const char *zDb, unsigned int *pS1, unsigned int *pS2){
   return rc;
 }
 
-/* Re-acquire the read pin so that it lands on a WAL read lock (1..4).
-** SQLite chooses READ_LOCK(0) when the WAL is empty/fully backfilled
-** at read-transaction start; such a pin does not prevent resets.
-** There is no in-place upgrade: end the transaction and start a new
-** one while the WAL is non-empty.  The tiny gap between COMMIT and
-** BEGIN is covered by the salt checks / full-resync fallback.
-** Call only when a transaction is open. */
-static void watchRepinWal(SQLiteRsync *p){
-  runSql(p, "COMMIT");
-  watchPinWal(p);
-}
 
 /* Issue a self-controlled PASSIVE checkpoint, avoiding a full resync.
 **
@@ -2701,7 +2690,6 @@ static int runServer(SQLiteRsync *pTemplate, int port){
   ServerThread aThread[MAX_RSYNC_CLIENTS];
   unsigned int szPg = 0;
   sqlite3_int64 lastCkpt;
-  u64 nFrameAtPin = 0;   /* Frame count when the read pin was last set */
   int i;
 
   memset(aThread, 0, sizeof(aThread));
@@ -2814,7 +2802,6 @@ static int runServer(SQLiteRsync *pTemplate, int port){
       int bTime;
       int allCaughtUp = 1;
       if( walTailOpen(&p, &wt, szPg)!=0 ){
-        nFrameAtPin = 0;
         continue;
       }
       /* Use the logical end of the current WAL generation, not the
@@ -2822,22 +2809,14 @@ static int runServer(SQLiteRsync *pTemplate, int port){
       ** generations remain in the file and must not be counted. */
       iEnd = walLogicalEnd(&wt, szPg);
       nFrame = (iEnd-32)/(szPg+24);
-      /* Lock upgrade: if the WAL was empty when our read pin was
-      ** acquired, the pin sits on READ_LOCK(0) and does not prevent
-      ** resets.  Now that committed frames exist, re-pin so the new
-      ** read transaction lands on a WAL read lock (1..4).  Track the
-      ** frame count at the last pin: whenever it grows from zero,
-      ** upgrade once. */
-      if( nFrame>0 && nFrameAtPin==0 ){
-        watchRepinWal(&p);
-        nFrameAtPin = nFrame;
-        if( p.eVerbose>=2 ){
-          rsyncLog("server: WAL read pin upgraded (%llu frames)",
-                   (unsigned long long)nFrame);
-        }
-      }else if( nFrame==0 ){
-        nFrameAtPin = 0;
-      }
+      /* No lock upgrade is needed here.  Even if our read pin landed on
+      ** READ_LOCK(0) (WAL empty at pin time), holding it blocks external
+      ** checkpoints from acquiring the exclusive READ_LOCK(0) needed to
+      ** backfill, which keeps nBackfill < mxFrame and thus prevents any
+      ** reset.  So a held lock-0 pin protects against frame loss just
+      ** like a 1..4 pin.  The only place a 1..4 pin is required is the
+      ** re-pin right after our own checkpoint (WAL fully backfilled),
+      ** which watchCheckpoint handles via the dummy write. */
       bTime = nFrame>0 && (currentTime()-lastCkpt)>=WATCH_CKPT_MS;
       if( nFrame<WATCH_CKPT_FRAMES && !bTime ) continue;
       pthread_mutex_lock(&srvMutex);
@@ -2868,10 +2847,6 @@ static int runServer(SQLiteRsync *pTemplate, int port){
         if( p.nErr==0 && sqlite3_get_autocommit(p.db) ){
           watchPinWal(&p);
         }
-        /* After a checkpoint the WAL may be empty again (reset with
-        ** only the dummy frame, or fully consumed); force the upgrade
-        ** check to re-evaluate on the next non-empty round. */
-        nFrameAtPin = 0;
         lastCkpt = currentTime();
         pthread_mutex_lock(&srvMutex);
         for(i=0; i<(int)(sizeof(aThread)/sizeof(aThread[0])); i++){
