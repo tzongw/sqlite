@@ -1847,20 +1847,27 @@ static int watchCheckpoint(SQLiteRsync *p, WalTail *pW, u64 nExpected){
                  busy, nLog, nCkpt);
   }
 
-  /* Append a dummy page-1 frame (user_version written back unchanged).
-  ** This serves two purposes:
-  **   (a) It grabs the write lock, preventing other writers from
-  **       appending-and-resetting the WAL during the unlocked window.
-  **   (b) It forces a WAL restart if our checkpoint fully backfilled
-  **       the log, giving the re-pin below a non-empty WAL to lock
-  **       onto (instead of READ_LOCK(0), which does not prevent
-  **       resets).  The restart happens at write time, before this
-  **       statement commits, so the new salt is read while we still
-  **       hold the write lock.
+  /* Append a dummy page-1 frame (user_version written back unchanged),
+  ** but only when the checkpoint fully backfilled a non-empty WAL.
+  ** The dummy write serves two purposes:
+  **   (a) It is the next write transaction after a full backfill, so
+  **       walRestartLog() resets the WAL (new salt, frames reused from
+  **       the start) -- this is what actually recycles the WAL.
+  **   (b) It leaves a fresh un-backfilled frame in the new WAL, so the
+  **       re-pin below lands on a WAL read lock (1..4) instead of
+  **       READ_LOCK(0), which does not prevent resets.
+  ** If the checkpoint was blocked or only partially backfilled
+  ** (busy!=0 or nCkpt<nLog), the WAL still holds un-backfilled frames:
+  ** no reset can occur, the re-pin is safe without the dummy write,
+  ** and the salt check below will take the "unchanged" path.  Skipping
+  ** the write avoids needless write-lock contention with the user's
+  ** workload.  An empty WAL (nLog==0) also needs no dummy write.
   */
-  runSqlReturnUInt(p, &uver, "PRAGMA user_version");
-  runSql(p, "PRAGMA user_version=%u", uver);
-  if( p->nErr ) return 2;
+  if( busy==0 && nLog==nCkpt && nLog>0 ){
+    runSqlReturnUInt(p, &uver, "PRAGMA user_version");
+    runSql(p, "PRAGMA user_version=%u", uver);
+    if( p->nErr ) return 2;
+  }
 
   /* Re-pin the WAL BEFORE reading the new salt.  Pinning first blocks
   ** any further external reset, so the salt read afterwards is
@@ -1872,9 +1879,11 @@ static int watchCheckpoint(SQLiteRsync *p, WalTail *pW, u64 nExpected){
   watchPinWal(p);
   if( p->nErr ) return 2;
   if( walTailReadSalt(pW, &newSalt1, &newSalt2) ){
+    /* Cannot read the WAL header (e.g. file removed).  The read pin
+    ** above is already held; just drop the tail state and force a
+    ** full resync so the cursors are rebuilt from a known snapshot. */
     walTailReset(pW);
-    watchPinWal(p);
-    return 0;
+    return 2;
   }
 
   if( newSalt1==pW->salt1 && newSalt2==pW->salt2 ){
