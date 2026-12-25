@@ -89,6 +89,7 @@ struct SQLiteRsync {
                            ** server main thread holds the WAL read pin
                            ** and performs checkpoints; this thread only
                            ** reports progress and obeys reset notices. */
+  int workerId;            /* Slot index for log identification (-1 if none) */
   sqlite3_uint64 nOut;     /* Bytes transmitted */
   sqlite3_uint64 nIn;      /* Bytes received */
   unsigned int nPage;      /* Total number of pages in the database */
@@ -2351,7 +2352,8 @@ origin_restart:
       int bWalNow = walFileSalt(p->zOrigin, &s1, &s2);
       if( bWalNow!=bSyncWal || s1!=syncSalt1 || s2!=syncSalt2 ){
         if( p->pSlot ){
-          rsyncLog("worker: WAL reset during initial sync, redoing");
+          rsyncLog("worker[%d]: WAL reset during initial sync, redoing",
+                   p->workerId);
         }else if( p->eVerbose>=1 ){
           infoMsg(p, "watch: WAL reset during sync, redoing full round");
         }
@@ -2376,7 +2378,7 @@ origin_restart:
     }
     wt.lastCkpt = currentTime();
     if( p->pSlot ){
-      rsyncLog("worker: initial sync complete, tailing WAL");
+      rsyncLog("worker[%d]: initial sync complete, tailing WAL", p->workerId);
     }else if( p->eVerbose>=1 ){
       infoMsg(p, "watch: initial sync complete, tailing WAL");
     }
@@ -2429,7 +2431,7 @@ watch_resync:
       if( wrc==2 ){
         /* WAL was reset or frames were missed.  Do a full resync. */
         if( p->pSlot ){
-          rsyncLog("worker: full resync triggered");
+          rsyncLog("worker[%d]: full resync triggered", p->workerId);
         }else if( p->eVerbose>=1 ){
           infoMsg(p, "watch: WAL reset detected, starting full resync");
         }
@@ -2564,6 +2566,7 @@ static int tcpStreams(int fd, FILE **ppIn, FILE **ppOut){
 typedef struct ServerThread ServerThread;
 struct ServerThread {
   pthread_t tid;         /* Worker thread id */
+  int id;                /* Slot index, for log identification */
   int cfd;               /* Client socket (owned by the worker) */
   int inUse;             /* Slot occupied */
   int done;              /* Worker has exited */
@@ -2667,6 +2670,7 @@ static void *clientWorker(void *pArg){
   ServerThread *pT = pW->pSlot;
   sqlite3_free(pW);
   ctx.pSlot = pT;
+  ctx.workerId = pT->id;
   ctx.isRemote = 0;
   if( tcpStreams(pT->cfd, &ctx.pIn, &ctx.pOut)==0 ){
     originSide(&ctx);
@@ -2765,6 +2769,7 @@ static int runServer(SQLiteRsync *pTemplate, int port){
           sqlite3_free(pArg);
         }else{
           memset(&aThread[slot], 0, sizeof(aThread[slot]));
+          aThread[slot].id = slot;
           aThread[slot].cfd = cfd;
           aThread[slot].inUse = 1;
           pArg->tmpl = *pTemplate;
