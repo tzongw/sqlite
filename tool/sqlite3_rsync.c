@@ -2582,6 +2582,8 @@ struct ServerThread {
   unsigned int salt1;    /* Worker's current WAL generation */
   unsigned int salt2;
   int resetPending;      /* Main thread reset the WAL; worker must rebase */
+  unsigned int oldSalt1; /* Generation the worker must currently be on */
+  unsigned int oldSalt2; /* for the rebase to be valid */
   unsigned int newSalt1; /* New generation for the rebase */
   unsigned int newSalt2;
   int resyncPending;     /* Worker must run a full resync */
@@ -2614,6 +2616,18 @@ static int childCheckParent(SQLiteRsync *p, WalTail *pW){
     rc = 2;
   }else if( pT->resetPending ){
     pT->resetPending = 0;
+    /* Defensive check: the rebase is only valid if this worker is
+    ** still on the generation the main thread believed it was on when
+    ** it reset.  The catch-up handshake should guarantee this, but
+    ** verifying locally makes the worker self-sufficient: any
+    ** generation mismatch means something happened that this worker
+    ** did not observe, so fall back to a full resync. */
+    if( !pW->bValid
+     || pW->salt1!=pT->oldSalt1 || pW->salt2!=pT->oldSalt2
+    ){
+      pthread_mutex_unlock(&srvMutex);
+      return 2;
+    }
     /* Rebase the tail cursor onto the new WAL generation.  All frames
     ** of the old generation were consumed before the main thread
     ** performed the reset. */
@@ -2863,6 +2877,10 @@ static int runServer(SQLiteRsync *pTemplate, int port){
         for(i=0; i<(int)(sizeof(aThread)/sizeof(aThread[0])); i++){
           if( !aThread[i].inUse ) continue;
           if( crc==0 && wt.bValid ){
+            /* Record the generation this worker was verified to be on
+            ** at decision time; the worker checks it before rebasing. */
+            aThread[i].oldSalt1 = aThread[i].salt1;
+            aThread[i].oldSalt2 = aThread[i].salt2;
             aThread[i].newSalt1 = wt.salt1;
             aThread[i].newSalt2 = wt.salt2;
             aThread[i].resetPending = 1;
