@@ -1861,15 +1861,21 @@ static int watchCheckpoint(SQLiteRsync *p, WalTail *pW, u64 nExpected){
   runSqlReturnUInt(p, &uver, "PRAGMA user_version");
   runSql(p, "PRAGMA user_version=%u", uver);
   if( p->nErr ) return 2;
+
+  /* Re-pin the WAL BEFORE reading the new salt.  Pinning first blocks
+  ** any further external reset, so the salt read afterwards is
+  ** guaranteed to describe the same generation we pinned.  Reading
+  ** first and pinning second would leave a window where an external
+  ** reset could change the generation between the read and the pin,
+  ** making the salt check validate a stale value against a different
+  ** pinned generation. */
+  watchPinWal(p);
+  if( p->nErr ) return 2;
   if( walTailReadSalt(pW, &newSalt1, &newSalt2) ){
     walTailReset(pW);
     watchPinWal(p);
     return 0;
   }
-
-  /* Re-pin the WAL immediately. */
-  watchPinWal(p);
-  if( p->nErr ) return 2;
 
   if( newSalt1==pW->salt1 && newSalt2==pW->salt2 ){
     /* No reset happened (other readers blocked it, or WAL was empty).
