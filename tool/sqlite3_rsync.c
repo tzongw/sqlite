@@ -1426,6 +1426,9 @@ struct WalTail {
   sqlite3_int64 lastCkpt;  /* Time of last self-issued checkpoint */
   u64 iVerified;       /* Logical-end scan cursor (main thread only) */
   unsigned int vS1, vS2;   /* Running checksum at offset iVerified */
+  u8 bValid;           /* True once salt1/salt2 hold a real generation.
+                       ** Salts are random and may legitimately be 0,
+                       ** so zero values alone cannot mean "unset". */
 };
 
 /* Checkpoint policy for --watch mode.  While watching, the origin holds
@@ -1481,6 +1484,7 @@ static void walTailReset(WalTail *pW){
   pW->s1 = pW->s2 = 0;
   pW->iVerified = 0;
   pW->vS1 = pW->vS2 = 0;
+  pW->bValid = 0;
 }
 
 /* Extend the running WAL checksum (s1,s2) over nByte bytes of aData.
@@ -1552,8 +1556,8 @@ static int walTailOpen(SQLiteRsync *p, WalTail *pW, unsigned int szPg){
   salt1 = walGetU32(hdr+16);
   salt2 = walGetU32(hdr+20);
   szFile = walFileSize(pW->pWal);
-  if( salt1!=pW->salt1 || salt2!=pW->salt2 ){
-    if( pW->iNext>0 ) return 2;   /* WAL generation changed: full resync */
+  if( !pW->bValid || salt1!=pW->salt1 || salt2!=pW->salt2 ){
+    if( pW->bValid && pW->iNext>0 ) return 2;  /* generation changed */
     /* First scan after a full sync: initialize the checksum from the
     ** WAL header and start reading at the first frame. */
     pW->salt1 = salt1;
@@ -1561,6 +1565,7 @@ static int walTailOpen(SQLiteRsync *p, WalTail *pW, unsigned int szPg){
     pW->s1 = pW->s2 = 0;
     walCksum(&pW->s1, &pW->s2, hdr, 24, (hdr[3]&1)!=0);
     pW->iNext = 32;
+    pW->bValid = 1;
   }
   if( pW->iNext<32 || pW->iNext>szFile
    || ((pW->iNext-32)%(szPg+24))!=0
@@ -1802,6 +1807,42 @@ static void watchPinWal(SQLiteRsync *p){
   runSqlReturnUInt(p, &dummy, "SELECT count(*) FROM sqlite_master");
 }
 
+/* Read the salt pair from the WAL file header of database zDb, without
+** needing an open WalTail.  Return 1 on success, 0 if the WAL is
+** missing or unreadable.  Salts are random and may legitimately be
+** zero, so presence is reported by the return code, not by the values. */
+static int walFileSalt(const char *zDb, unsigned int *pS1, unsigned int *pS2){
+  char *zWal = sqlite3_mprintf("%s-wal", zDb);
+  FILE *f;
+  int rc = 0;
+  *pS1 = *pS2 = 0;
+  if( zWal==0 ) return 0;
+  f = fopen(zWal, "rb");
+  if( f ){
+    unsigned char hdr[24];
+    if( fread(hdr, 1, 24, f)==24 ){
+      *pS1 = walGetU32(hdr+16);
+      *pS2 = walGetU32(hdr+20);
+      rc = 1;
+    }
+    fclose(f);
+  }
+  sqlite3_free(zWal);
+  return rc;
+}
+
+/* Re-acquire the read pin so that it lands on a WAL read lock (1..4).
+** SQLite chooses READ_LOCK(0) when the WAL is empty/fully backfilled
+** at read-transaction start; such a pin does not prevent resets.
+** There is no in-place upgrade: end the transaction and start a new
+** one while the WAL is non-empty.  The tiny gap between COMMIT and
+** BEGIN is covered by the salt checks / full-resync fallback.
+** Call only when a transaction is open. */
+static void watchRepinWal(SQLiteRsync *p){
+  runSql(p, "COMMIT");
+  watchPinWal(p);
+}
+
 /* Issue a self-controlled PASSIVE checkpoint, avoiding a full resync.
 **
 ** Preconditions: the read transaction has been released by the caller
@@ -1933,6 +1974,7 @@ static int watchCheckpoint(SQLiteRsync *p, WalTail *pW, u64 nExpected){
       pW->iNext = 32;
       pW->iVerified = 0;   /* logical-end scan restarts for new generation */
       pW->vS1 = pW->vS2 = 0;
+      pW->bValid = 1;
     }
     pW->lastCkpt = currentTime();
     return 0;
@@ -2044,6 +2086,8 @@ static void originSide(SQLiteRsync *p){
   sqlite3_stmt *pInsHash = 0;           /* Record a bad hash */
   char buf[200];
   WalTail wt;                           /* WAL tail state for --watch */
+  unsigned int syncSalt1 = 0, syncSalt2 = 0;  /* WAL salts at sync start */
+  int bSyncWal = 0;                     /* WAL present at sync start */
 
   memset(&wt, 0, sizeof(wt));
   p->isReplica = 0;
@@ -2067,6 +2111,15 @@ origin_restart:
     }
     hashRegister(p->db);
     runSql(p, "BEGIN");
+    if( p->bWatch ){
+      /* Remember the WAL generation at snapshot time.  If the WAL is
+      ** reset while this sync round runs (possible when our read pin
+      ** landed on READ_LOCK(0) because the WAL was empty), commits may
+      ** have been moved into the main database after our snapshot was
+      ** taken; they would be missed by both the snapshot and the tail.
+      ** Detected after the round by comparing salts. */
+      bSyncWal = walFileSalt(p->zOrigin, &syncSalt1, &syncSalt2);
+    }
     if( p->bWalOnly ){
       runSqlReturnText(p, buf, "PRAGMA journal_mode");
       if( sqlite3_stricmp(buf,"wal")!=0 ){
@@ -2300,6 +2353,26 @@ origin_restart:
   }
 
   if( p->bWatch && p->nErr==0 && p->nWrErr==0 && !p->bCommCheck ){
+    /* Verify the WAL generation did not change during the sync round.
+    ** A change means an external reset may have moved post-snapshot
+    ** commits into the main database where neither this snapshot nor
+    ** the WAL tail can see them: redo the full round. */
+    {
+      unsigned int s1 = 0, s2 = 0;
+      int bWalNow = walFileSalt(p->zOrigin, &s1, &s2);
+      if( bWalNow!=bSyncWal || s1!=syncSalt1 || s2!=syncSalt2 ){
+        if( p->pSlot ){
+          rsyncLog("worker: WAL reset during initial sync, redoing");
+        }else if( p->eVerbose>=1 ){
+          infoMsg(p, "watch: WAL reset during sync, redoing full round");
+        }
+        runSql(p, "COMMIT");
+        walTailReset(&wt);
+        writeByte(p, ORIGIN_RESYNC);
+        fflush(p->pOut);
+        goto origin_restart;
+      }
+    }
     /* Release the initial-sync read snapshot.  In standalone --watch
     ** mode this process then holds its own long-lived WAL read pin and
     ** issues its own checkpoints.  In TCP server mode (pSlot!=NULL)
@@ -2555,6 +2628,7 @@ static int childCheckParent(SQLiteRsync *p, WalTail *pW){
         pW->s1 = pW->s2 = 0;
         walCksum(&pW->s1, &pW->s2, hdr, 24, (hdr[3]&1)!=0);
         pW->iNext = 32;
+        pW->bValid = 1;
         rc = 1;
       }else{
         rc = 2;
@@ -2564,6 +2638,7 @@ static int childCheckParent(SQLiteRsync *p, WalTail *pW){
       pW->salt1 = pT->newSalt1;
       pW->salt2 = pT->newSalt2;
       pW->iNext = 0;
+      pW->bValid = 1;
       rc = 1;
     }
   }
@@ -2612,6 +2687,7 @@ static int runServer(SQLiteRsync *pTemplate, int port){
   ServerThread aThread[MAX_RSYNC_CLIENTS];
   unsigned int szPg = 0;
   sqlite3_int64 lastCkpt;
+  u64 nFrameAtPin = 0;   /* Frame count when the read pin was last set */
   int i;
 
   memset(aThread, 0, sizeof(aThread));
@@ -2723,12 +2799,31 @@ static int runServer(SQLiteRsync *pTemplate, int port){
       u64 nFrame;
       int bTime;
       int allCaughtUp = 1;
-      if( walTailOpen(&p, &wt, szPg)!=0 ) continue;
+      if( walTailOpen(&p, &wt, szPg)!=0 ){
+        nFrameAtPin = 0;
+        continue;
+      }
       /* Use the logical end of the current WAL generation, not the
       ** physical file size: after a reset, stale frames of older
       ** generations remain in the file and must not be counted. */
       iEnd = walLogicalEnd(&wt, szPg);
       nFrame = (iEnd-32)/(szPg+24);
+      /* Lock upgrade: if the WAL was empty when our read pin was
+      ** acquired, the pin sits on READ_LOCK(0) and does not prevent
+      ** resets.  Now that committed frames exist, re-pin so the new
+      ** read transaction lands on a WAL read lock (1..4).  Track the
+      ** frame count at the last pin: whenever it grows from zero,
+      ** upgrade once. */
+      if( nFrame>0 && nFrameAtPin==0 ){
+        watchRepinWal(&p);
+        nFrameAtPin = nFrame;
+        if( p.eVerbose>=2 ){
+          rsyncLog("server: WAL read pin upgraded (%llu frames)",
+                   (unsigned long long)nFrame);
+        }
+      }else if( nFrame==0 ){
+        nFrameAtPin = 0;
+      }
       bTime = nFrame>0 && (currentTime()-lastCkpt)>=WATCH_CKPT_MS;
       if( nFrame<WATCH_CKPT_FRAMES && !bTime ) continue;
       pthread_mutex_lock(&srvMutex);
@@ -2759,11 +2854,15 @@ static int runServer(SQLiteRsync *pTemplate, int port){
         if( p.nErr==0 && sqlite3_get_autocommit(p.db) ){
           watchPinWal(&p);
         }
+        /* After a checkpoint the WAL may be empty again (reset with
+        ** only the dummy frame, or fully consumed); force the upgrade
+        ** check to re-evaluate on the next non-empty round. */
+        nFrameAtPin = 0;
         lastCkpt = currentTime();
         pthread_mutex_lock(&srvMutex);
         for(i=0; i<(int)(sizeof(aThread)/sizeof(aThread[0])); i++){
           if( !aThread[i].inUse ) continue;
-          if( crc==0 && wt.salt1!=0 ){
+          if( crc==0 && wt.bValid ){
             aThread[i].newSalt1 = wt.salt1;
             aThread[i].newSalt2 = wt.salt2;
             aThread[i].resetPending = 1;
