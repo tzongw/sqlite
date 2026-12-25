@@ -2386,6 +2386,17 @@ origin_restart:
       int wrc;
       rsyncSleep(p->watchMs);
       if( rsyncStopFlag ) break;
+      /* Detect client disconnect even when idle (no new frames to send,
+      ** so no write would otherwise reveal the closed socket).  The
+      ** replica never sends unsolicited data during the tail phase, so
+      ** any readable byte or EOF means the client went away. */
+      {
+        char probe;
+        ssize_t r = recv(fileno(p->pIn), &probe, 1, MSG_PEEK|MSG_DONTWAIT);
+        if( r==0 || (r<0 && errno!=EAGAIN && errno!=EWOULDBLOCK) ){
+          break;   /* client disconnected */
+        }
+      }
       if( p->pSlot ){
         int prc = childCheckParent(p, &wt);
         if( prc==2 ){
@@ -2672,11 +2683,14 @@ static void *clientWorker(void *pArg){
   ctx.pSlot = pT;
   ctx.workerId = pT->id;
   ctx.isRemote = 0;
+  rsyncLog("worker[%d]: serving client", pT->id);
   if( tcpStreams(pT->cfd, &ctx.pIn, &ctx.pOut)==0 ){
     originSide(&ctx);
     if( ctx.pIn ) fclose(ctx.pIn);
     if( ctx.pOut ) fclose(ctx.pOut);
   }
+  rsyncLog("worker[%d]: client session ended (%s)", pT->id,
+           ctx.nErr ? "error" : (rsyncStopFlag ? "shutdown" : "clean"));
   pthread_mutex_lock(&srvMutex);
   pT->done = 1;
   pthread_mutex_unlock(&srvMutex);
