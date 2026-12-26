@@ -2397,6 +2397,15 @@ origin_restart:
     }else if( p->eVerbose>=1 ){
       infoMsg(p, "watch: initial sync complete, tailing WAL");
     }
+    {
+    /* A generation change seen by walTailOpen() may be the main
+    ** thread's own checkpoint whose reset notice has not been published
+    ** yet (publication lags the on-disk salt change by a millisecond or
+    ** so).  Defer the resync decision by one poll round: the next round
+    ** starts with childCheckParent(), which consumes the notice and
+    ** rebases if it was ours.  Only a mismatch that survives that second
+    ** check forces a full resync. */
+    int bMismatchPending = 0;
     while( !rsyncStopFlag && p->nErr==0 && p->nWrErr==0 ){
       int wrc;
       rsyncSleep(p->watchMs);
@@ -2424,6 +2433,18 @@ origin_restart:
         }
       }
       wrc = walTailOpen(p, &wt, szPg);
+      if( wrc==2 && p->pSlot && !bMismatchPending ){
+        /* First sighting of a generation change: give the main thread
+        ** one round to publish its reset notice before resyncing. */
+        bMismatchPending = 1;
+        if( rsyncWatchDebug ){
+          fprintf(stderr, "worker[%d]: generation change, deferring "
+                  "resync decision by one round\n", p->workerId);
+        }
+        childReportProgress(p, &wt);
+        continue;
+      }
+      bMismatchPending = 0;
       if( rsyncWatchDebug && wrc==2 ){
         fprintf(stderr, "worker[%d] resync: walTailOpen=2 iNext=%llu "
                 "salt=%08x,%08x bValid=%d\n", p->workerId,
@@ -2482,6 +2503,7 @@ watch_resync:
         if( p->nErr || p->nWrErr ) break;
         goto origin_restart;
       }
+    }
     }
     writeByte(p, ORIGIN_END);
     fflush(p->pOut);
@@ -2671,11 +2693,12 @@ static int childCheckParent(SQLiteRsync *p, WalTail *pW){
         rc = 2;
       }
     }else{
-      /* No WAL open yet; just adopt the new generation identity. */
-      pW->salt1 = pT->newSalt1;
-      pW->salt2 = pT->newSalt2;
-      pW->iNext = 0;
-      pW->bValid = 1;
+      /* No WAL open yet (e.g. right after a full resync reset the tail
+      ** state).  Do NOT set bValid: walTailOpen() must take its
+      ** first-scan path and initialize the cursor from the actual WAL
+      ** header.  Setting bValid with iNext==0 would fail the cursor
+      ** sanity check there and spuriously force another full resync. */
+      pW->bValid = 0;
       rc = 1;
     }
   }
