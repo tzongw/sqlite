@@ -2627,6 +2627,7 @@ static int childCheckParent(SQLiteRsync *p, WalTail *pW){
   pthread_mutex_lock(&srvMutex);
   if( pT->resyncPending ){
     pT->resyncPending = 0;
+    pT->resetPending = 0;   /* a full resync supersedes any pending rebase */
     rc = 2;
   }else if( pT->resetPending ){
     pT->resetPending = 0;
