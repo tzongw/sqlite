@@ -2742,6 +2742,20 @@ static int runServer(SQLiteRsync *pTemplate, int port){
     runSqlReturnUInt(&p, &szPg, "PRAGMA page_size");
   }
   runSql(&p, "PRAGMA wal_autocheckpoint=0");
+  /* Write a dummy page-1 frame (user_version written back unchanged)
+  ** before pinning, so the WAL is non-empty and the read pin lands on a
+  ** WAL read lock (1..4) rather than READ_LOCK(0).  This closes the
+  ** startup window where an empty WAL would let the user's first write
+  ** transaction reset the WAL (an external salt change forcing a full
+  ** resync).  With a 1..4 pin held from the start, the only WAL resets
+  ** are the ones this server issues itself via watchCheckpoint(), so
+  ** salt changes stay under our control and full resyncs are limited to
+  ** rare checkpoint-window races. */
+  {
+    unsigned int uver = 0;
+    runSqlReturnUInt(&p, &uver, "PRAGMA user_version");
+    runSql(&p, "PRAGMA user_version=%u", uver);
+  }
   watchPinWal(&p);
   lastCkpt = currentTime();
   rsyncLog("server: listening on port %d, origin %s, interval %dms",
