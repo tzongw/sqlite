@@ -1910,13 +1910,15 @@ static int watchCheckpoint(SQLiteRsync *p, WalTail *pW, u64 nExpected){
     if( p->nErr ) return 2;
   }
 
-  /* Re-pin the WAL BEFORE reading the new salt.  Pinning first blocks
-  ** any further external reset, so the salt read afterwards is
-  ** guaranteed to describe the same generation we pinned.  Reading
-  ** first and pinning second would leave a window where an external
-  ** reset could change the generation between the read and the pin,
-  ** making the salt check validate a stale value against a different
-  ** pinned generation. */
+  /* Re-pin the WAL BEFORE reading the new salt, to shrink the window
+  ** in which an external reset can change the generation between the
+  ** pin and the salt read.  The pin usually lands on a WAL read lock
+  ** (1..4), which blocks further resets, but it may still land on
+  ** READ_LOCK(0) (empty WAL, or an external checkpoint backfilled the
+  ** dummy frame before we re-pinned); READ_LOCK(0) does not prevent
+  ** resets.  So the salt read is not guaranteed to be stable -- the
+  ** salt/count verification below is the actual safety net: any reset
+  ** we did not fully account for forces a full resync. */
   watchPinWal(p);
   if( p->nErr ) return 2;
   if( walTailReadSalt(pW, &newSalt1, &newSalt2) ){
