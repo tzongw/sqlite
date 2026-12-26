@@ -1430,9 +1430,14 @@ struct WalTail {
   sqlite3_int64 lastCkpt;  /* Time of last self-issued checkpoint */
   u64 iVerified;       /* Logical-end scan cursor (main thread only) */
   unsigned int vS1, vS2;   /* Running checksum at offset iVerified */
-  u8 bValid;           /* True once salt1/salt2 hold a real generation.
-                       ** Salts are random and may legitimately be 0,
-                       ** so zero values alone cannot mean "unset". */
+  u8 bValid;           /* True once salt1/salt2 hold a real generation
+                       ** and s1/s2 are the matching checksum seed at
+                       ** iNext.  (Salts are random and may legitimately
+                       ** be 0, so zero values alone cannot mean
+                       ** "unset".)  The logical-end cursor is separate:
+                       ** iVerified>=32 means iVerified/vS1/vS2 are
+                       ** initialized; they are validated against the
+                       ** live WAL header salts on every use. */
 };
 
 /* Checkpoint policy for --watch mode.  While watching, the origin holds
@@ -1970,9 +1975,9 @@ static int watchCheckpoint(SQLiteRsync *p, WalTail *pW, u64 nExpected){
       pW->s1 = pW->s2 = 0;
       walCksum(&pW->s1, &pW->s2, hdr, 24, (hdr[3]&1)!=0);
       pW->iNext = 32;
+      pW->bValid = 1;
       pW->iVerified = 0;   /* logical-end scan restarts for new generation */
       pW->vS1 = pW->vS2 = 0;
-      pW->bValid = 1;
     }
     pW->lastCkpt = currentTime();
     return 0;
