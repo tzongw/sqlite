@@ -1411,6 +1411,9 @@ static void closeDb(SQLiteRsync *p){
 
 sqlite3_int64 currentTime(void);   /* Forward reference */
 
+/* Debug flag, sampled once from RSYNC_WATCH_DEBUG at startup. */
+static int rsyncWatchDebug = 0;
+
 /* State used by the origin to tail the WAL file of the source database.
 ** After each full sync round, only frames appended to the WAL since the
 ** previous round are read, so that the cost of each incremental round is
@@ -1976,7 +1979,7 @@ static int watchCheckpoint(SQLiteRsync *p, WalTail *pW, u64 nExpected){
   }
   /* Some other process reset the WAL during the unlocked window.
   ** Frames may have been missed.  Fall back to a full resync. */
-  if( getenv("RSYNC_WATCH_DEBUG") ){
+  if( rsyncWatchDebug ){
     fprintf(stderr, "ckpt FAIL: busy=%u nLog=%u nCkpt=%u nExpected=%llu "
             "oldSalt=%08x,%08x newSalt=%08x,%08x diff=%d\n",
             busy, nLog, nCkpt, (unsigned long long)nExpected,
@@ -2412,11 +2415,20 @@ origin_restart:
       if( p->pSlot ){
         int prc = childCheckParent(p, &wt);
         if( prc==2 ){
+          if( rsyncWatchDebug ){
+            fprintf(stderr, "worker[%d] resync: from childCheckParent\n",
+                    p->workerId);
+          }
           wrc = 2;
           goto watch_resync;
         }
       }
       wrc = walTailOpen(p, &wt, szPg);
+      if( rsyncWatchDebug && wrc==2 ){
+        fprintf(stderr, "worker[%d] resync: walTailOpen=2 iNext=%llu "
+                "salt=%08x,%08x bValid=%d\n", p->workerId,
+                (unsigned long long)wt.iNext, wt.salt1, wt.salt2, wt.bValid);
+      }
       if( wrc==1 ){
         /* Cannot read the WAL right now.  If the file is truly gone
         ** (removed when the last origin connection closed), all content
@@ -2430,6 +2442,10 @@ origin_restart:
       }
       if( wrc==0 ){
         wrc = walTailScan(p, &wt, szPg, originPushRound, 0);
+        if( rsyncWatchDebug && wrc==2 ){
+          fprintf(stderr, "worker[%d] resync: walTailScan=2 iNext=%llu\n",
+                  p->workerId, (unsigned long long)wt.iNext);
+        }
       }
       if( p->pSlot ){
         childReportProgress(p, &wt);
@@ -3479,6 +3495,7 @@ int main(int argc, char const * const *argv){
   ctx.iProtocol = PROTOCOL_VERSION;
   sqlite3_initialize();
   rsyncInstallSignalHandlers();
+  rsyncWatchDebug = (getenv("RSYNC_WATCH_DEBUG")!=0);
   for(i=1; i<argc; i++){
     const char *z = argv[i];
     if( z[0]=='-' && z[1]=='-' && z[2]!=0 ) z++;
