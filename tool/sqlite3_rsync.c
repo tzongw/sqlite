@@ -1855,7 +1855,9 @@ static int walFileSalt(const char *zDb, unsigned int *pS1, unsigned int *pS2){
 **      was released and frames may have been missed: return 2 so the
 **      caller falls back to a full resync.
 **
-** Return 0 to continue incremental tailing, 2 to force a full resync.
+** Return 0 if the WAL was reset and consumers must rebase, 1 if no
+** reset occurred (salt unchanged; consumers keep their cursors and no
+** notification is needed), 2 to force a full resync.
 */
 static int watchCheckpoint(SQLiteRsync *p, WalTail *pW, u64 nExpected){
   unsigned int busy = 1, nLog = 0, nCkpt = 0;
@@ -1918,10 +1920,13 @@ static int watchCheckpoint(SQLiteRsync *p, WalTail *pW, u64 nExpected){
   }
 
   if( newSalt1==pW->salt1 && newSalt2==pW->salt2 ){
-    /* No reset happened (other readers blocked it, or WAL was empty).
-    ** The tail cursor remains valid. */
+    /* No reset happened: the dummy write could not acquire the exclusive
+    ** read locks (a consumer was pinning the WAL), or the WAL was empty.
+    ** The generation is unchanged, so consumers must NOT rebase -- their
+    ** cursors stay valid.  Return 1 so the caller skips the reset
+    ** notification entirely. */
     pW->lastCkpt = currentTime();
-    return 0;
+    return 1;
   }
   /* nCkpt is the CUMULATIVE backfill watermark (wal-index nBackfill),
   ** not the count backfilled by this call alone (see wal.c: *pnCkpt =
@@ -1971,6 +1976,13 @@ static int watchCheckpoint(SQLiteRsync *p, WalTail *pW, u64 nExpected){
   }
   /* Some other process reset the WAL during the unlocked window.
   ** Frames may have been missed.  Fall back to a full resync. */
+  if( getenv("RSYNC_WATCH_DEBUG") ){
+    fprintf(stderr, "ckpt FAIL: busy=%u nLog=%u nCkpt=%u nExpected=%llu "
+            "oldSalt=%08x,%08x newSalt=%08x,%08x diff=%d\n",
+            busy, nLog, nCkpt, (unsigned long long)nExpected,
+            pW->salt1, pW->salt2, newSalt1, newSalt2,
+            (int)(newSalt1 - pW->salt1));
+  }
   rc = 2;
   return rc;
 }
@@ -2431,6 +2443,7 @@ origin_restart:
         if( (nFrame>=WATCH_CKPT_FRAMES || bTime) && wt.iNext==iEnd ){
           runSql(p, "COMMIT");          /* Release the WAL read pin */
           wrc = watchCheckpoint(p, &wt, nFrame);
+          if( wrc==1 ) wrc = 0;         /* no reset; keep tailing */
           if( p->nErr==0 && p->nWrErr==0 ){
             if( sqlite3_get_autocommit(p->db) ){
               watchPinWal(p);
@@ -2881,25 +2894,33 @@ static int runServer(SQLiteRsync *pTemplate, int port){
           watchPinWal(&p);
         }
         lastCkpt = currentTime();
-        pthread_mutex_lock(&srvMutex);
-        for(i=0; i<(int)(sizeof(aThread)/sizeof(aThread[0])); i++){
-          if( !aThread[i].inUse ) continue;
-          if( crc==0 && wt.bValid ){
-            /* Record the generation this worker was verified to be on
-            ** at decision time; the worker checks it before rebasing. */
-            aThread[i].oldSalt1 = aThread[i].salt1;
-            aThread[i].oldSalt2 = aThread[i].salt2;
-            aThread[i].newSalt1 = wt.salt1;
-            aThread[i].newSalt2 = wt.salt2;
-            aThread[i].resetPending = 1;
-          }else{
-            aThread[i].resyncPending = 1;
+        if( crc!=1 ){
+          /* crc==0: reset happened, tell workers to rebase.
+          ** crc==2: verification failed, tell workers to full-resync.
+          ** crc==1: no reset (salt unchanged), notify nobody. */
+          pthread_mutex_lock(&srvMutex);
+          for(i=0; i<(int)(sizeof(aThread)/sizeof(aThread[0])); i++){
+            if( !aThread[i].inUse ) continue;
+            if( crc==0 && wt.bValid ){
+              aThread[i].oldSalt1 = aThread[i].salt1;
+              aThread[i].oldSalt2 = aThread[i].salt2;
+              aThread[i].newSalt1 = wt.salt1;
+              aThread[i].newSalt2 = wt.salt2;
+              aThread[i].resetPending = 1;
+            }else{
+              aThread[i].resyncPending = 1;
+            }
           }
+          pthread_mutex_unlock(&srvMutex);
         }
-        pthread_mutex_unlock(&srvMutex);
-        rsyncLog("server: checkpoint %s, %llu frames recycled",
-                 crc==0 ? "reset" : "FAILED -> full resync",
-                 (unsigned long long)nFrame);
+        if( crc!=1 ){
+          rsyncLog("server: checkpoint %s, %llu frames recycled",
+                   crc==0 ? "reset" : "FAILED -> full resync",
+                   (unsigned long long)nFrame);
+        }else if( p.eVerbose>=2 ){
+          rsyncLog("server: checkpoint backfill only (no reset), %llu frames",
+                   (unsigned long long)nFrame);
+        }
       }
     }
   }
