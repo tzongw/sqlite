@@ -1841,38 +1841,65 @@ static int walFileSalt(const char *zDb, unsigned int *pS1, unsigned int *pS2){
 }
 
 
+/* WAL commit hook used during watchCheckpoint()'s dummy write.  The
+** nFrame argument is the number of frames in the WAL right after the
+** commit.  A value of 1 proves that THIS commit reset the WAL (the
+** frame count restarts from zero on reset); a larger value means the
+** commit merely appended to the existing generation.  This is decided
+** inside the commit itself, so it cannot be confused by an external
+** reset happening afterwards. */
+static int watchWalHook(void *pArg, sqlite3 *db, const char *zDb, int nFrame){
+  int *pbDidReset = (int*)pArg;
+  (void)db; (void)zDb;
+  *pbDidReset = (nFrame==1);
+  return SQLITE_OK;
+}
+
 /* Issue a self-controlled PASSIVE checkpoint, avoiding a full resync.
 **
 ** Preconditions: the read transaction has been released by the caller
 ** and the WAL tail cursor has consumed all commits (iNext at EOF).
 **
 ** Sequence:
-**   1. PRAGMA wal_checkpoint(PASSIVE)  -- may reset the WAL since we
-**      hold no read lock (unless other readers pin it).
-**   2. Write PRAGMA user_version back to its current value.  This
-**      appends a fresh page-1 frame so that the WAL is no longer fully
-**      backfilled, forcing the next read transaction onto a WAL read
-**      lock (1..4) instead of READ_LOCK(0) which does not prevent
-**      resets.
-**   3. Re-pin the WAL with a new read transaction.
-**   4. Verify: if the WAL header salt-1 advanced by exactly one from
-**      the value we knew, the only reset was our own checkpoint and
-**      all frames it moved were already consumed.  Reset the tail
-**      cursor to continue incrementally from the new WAL generation.
-**      Otherwise some other process reset the WAL while our read lock
-**      was released and frames may have been missed: return 2 so the
-**      caller falls back to a full resync.
+**   1. PRAGMA wal_checkpoint(PASSIVE).  The dummy write below is
+**      skipped unless the backfill watermark nCkpt equals nExpected:
+**      if unconsumed commits slipped in before the PRAGMA, they are
+**      backfilled but still in the WAL, so consumers keep tailing
+**      them and we must not reset the WAL out from under them.
+**   2. Inside BEGIN IMMEDIATE (WRITE lock held): verify the WAL salt
+**      still matches the generation the consumers know AND the live
+**      frame count is still exactly nExpected, then write PRAGMA
+**      user_version back to its current value and COMMIT, with a WAL
+**      commit hook installed.  The WRITE lock makes the verification
+**      atomic with the write, so our commit can only reset a WAL
+**      holding exactly the already-consumed frames.  The hook sets
+**      bDidReset: true if our own commit reset the WAL, false if a
+**      reader's pin blocked the reset and we only appended.  The
+**      write also leaves an un-backfilled frame so the re-pin below
+**      lands on a WAL read lock (1..4) instead of READ_LOCK(0).
+**   3. Re-pin the WAL with a new read transaction, then read the salt.
+**   4. If the salt is unchanged, no reset occurred: return 1.
+**      Otherwise rebase only if bDidReset and salt-1 advanced by
+**      exactly one: our own commit did the single reset, recycling
+**      exactly the frames verified in step 2.  If we only appended
+**      (bDidReset false), any salt change is an external reset that
+**      may have recycled frames appended after our commit -- the
+**      WRITE lock verification does not cover that window.  A salt
+**      advance greater than one means additional external resets.
+**      Either case returns 2 for a full resync.
 **
 ** Return 0 if the WAL was reset and consumers must rebase, 1 if no
 ** reset occurred (salt unchanged; consumers keep their cursors and no
 ** notification is needed), 2 to force a full resync.
 */
-static int watchCheckpoint(SQLiteRsync *p, WalTail *pW, u64 nExpected){
+static int watchCheckpoint(SQLiteRsync *p, WalTail *pW, u64 nExpected,
+                           unsigned int szPg){
   unsigned int busy = 1, nLog = 0, nCkpt = 0;
   unsigned int newSalt1 = 0, newSalt2 = 0;
   unsigned int uver = 0;
   sqlite3_stmt *pStmt = 0;
   int rc = 0;
+  int bDidReset = 0;     /* True if our dummy commit itself reset the WAL */
 
   if( pW->pWal==0 ) return 0;
   pStmt = prepareStmt(p, "PRAGMA wal_checkpoint(PASSIVE)");
@@ -1889,26 +1916,80 @@ static int watchCheckpoint(SQLiteRsync *p, WalTail *pW, u64 nExpected){
   }
 
   /* Append a dummy page-1 frame (user_version written back unchanged),
-  ** but only when the checkpoint fully backfilled a non-empty WAL.
-  ** The dummy write serves two purposes:
+  ** but only when the checkpoint fully backfilled exactly the frames
+  ** the consumers had already consumed.  The dummy write serves two
+  ** purposes:
   **   (a) It is the next write transaction after a full backfill, so
   **       walRestartLog() resets the WAL (new salt, frames reused from
   **       the start) -- this is what actually recycles the WAL.
   **   (b) It leaves a fresh un-backfilled frame in the new WAL, so the
   **       re-pin below lands on a WAL read lock (1..4) instead of
   **       READ_LOCK(0), which does not prevent resets.
-  ** If the checkpoint was blocked or only partially backfilled
-  ** (busy!=0 or nCkpt<nLog), the WAL still holds un-backfilled frames:
-  ** no reset can occur, the re-pin is safe without the dummy write,
-  ** and the salt check below will take the "unchanged" path.  Skipping
-  ** the write avoids needless write-lock contention with the user's
-  ** workload.  An empty WAL (nLog==0) also needs no dummy write.
+  ** nCkpt is the cumulative backfill watermark of the current
+  ** generation (every reset zeroes it).  nCkpt!=nExpected means
+  ** commits slipped in after the caller verified all consumers had
+  ** caught up; those frames are backfilled but still present in the
+  ** WAL, so consumers can keep tailing them -- we must just not reset
+  ** the WAL out from under them.  Skipping the dummy write leaves the
+  ** generation unchanged and the salt check below returns 1.
+  ** Likewise if the checkpoint was blocked or only partially
+  ** backfilled (busy!=0 or nCkpt<nLog): un-backfilled frames remain,
+  ** no reset can occur, and skipping the write avoids needless
+  ** write-lock contention with the user's workload.
   */
-  if( busy==0 && nLog==nCkpt && nLog>0 ){
+  if( busy==0 && nLog==nCkpt && nCkpt==nExpected ){
+    /* Hold the WRITE lock across the verification and the dummy write
+    ** so no external writer or checkpoint can change the WAL between
+    ** them.  Both checks are needed: the salt check catches an
+    ** external TRUNCATE/RESTART that already changed the generation;
+    ** the frame-count check catches frames appended and backfilled
+    ** without a salt change. */
+    runSql(p, "BEGIN IMMEDIATE");
+    if( p->nErr ) return 2;
+    {
+      unsigned int s1, s2;
+      if( walTailReadSalt(pW, &s1, &s2) || s1!=pW->salt1 || s2!=pW->salt2 ){
+        runSql(p, "ROLLBACK");
+        if( rsyncWatchDebug ){
+          fprintf(stderr, "ckpt FAIL: generation changed before dummy "
+                  "write (salt=%08x,%08x expected=%08x,%08x)\n",
+                  s1, s2, pW->salt1, pW->salt2);
+        }
+        return 2;
+      }
+      /* The salt check alone is not enough: an external writer may
+      ** have appended frames after our PRAGMA and an external
+      ** checkpoint may have backfilled them, all without changing
+      ** the salt.  Our reset would then recycle frames the consumers
+      ** never saw.  Re-verify the live frame count under the WRITE
+      ** lock: walLogicalEnd() re-reads the WAL header and extends the
+      ** verified commit cursor, so it must still be exactly where the
+      ** consumers were known to have caught up. */
+      if( walLogicalEnd(pW, szPg) != 32 + nExpected*(u64)(szPg+24) ){
+        runSql(p, "ROLLBACK");
+        if( rsyncWatchDebug ){
+          fprintf(stderr, "ckpt FAIL: frame count changed before dummy "
+                  "write (iVerified=%llu expected=%llu)\n",
+                  (unsigned long long)pW->iVerified,
+                  (unsigned long long)(32 + nExpected*(u64)(szPg+24)));
+        }
+        return 2;
+      }
+    }
     runSqlReturnUInt(p, &uver, "PRAGMA user_version");
+    sqlite3_wal_hook(p->db, watchWalHook, &bDidReset);
     runSql(p, "PRAGMA user_version=%u", uver);
+    runSql(p, "COMMIT");
+    /* The hook fires only when a statement ends in autocommit mode
+    ** (sqlite3Step: rc==SQLITE_DONE && db->autoCommit).  Inside this
+    ** explicit transaction the PRAGMA does not trigger it; the COMMIT
+    ** statement does.  So uninstall the hook only after COMMIT. */
+    sqlite3_wal_hook(p->db, 0, 0);
     if( p->nErr ) return 2;
   }
+  /* If the dummy write was skipped, bDidReset stays false; any salt
+  ** change observed below is external and may have recycled
+  ** unconsumed frames. */
 
   /* Re-pin the WAL BEFORE reading the new salt, to shrink the window
   ** in which an external reset can change the generation between the
@@ -1930,32 +2011,28 @@ static int watchCheckpoint(SQLiteRsync *p, WalTail *pW, u64 nExpected){
   }
 
   if( newSalt1==pW->salt1 && newSalt2==pW->salt2 ){
-    /* No reset happened: the dummy write could not acquire the exclusive
-    ** read locks (a consumer was pinning the WAL), or the WAL was empty.
-    ** The generation is unchanged, so consumers must NOT rebase -- their
+    /* No reset happened: either no dummy write was issued, or it only
+    ** appended because a consumer's pin blocked the reset.  The
+    ** generation is unchanged, so consumers must NOT rebase -- their
     ** cursors stay valid.  Return 1 so the caller skips the reset
     ** notification entirely. */
     pW->lastCkpt = currentTime();
     return 1;
   }
-  /* nCkpt is the CUMULATIVE backfill watermark (wal-index nBackfill),
-  ** not the count backfilled by this call alone (see wal.c: *pnCkpt =
-  ** nBackfill).  Comparing it against nExpected is valid here because
-  ** every successful reset zeroes nBackfill (walRestartHdr), so within
-  ** the current WAL generation the cumulative watermark equals the
-  ** number of frames backfilled since the generation start -- the same
-  ** basis on which nExpected (the logical frame count at decision time)
-  ** is measured.  If a new commit slipped into the unlocked window, it
-  ** raises both nLog and nBackfill above nExpected, failing this check
-  ** and forcing a full resync rather than losing the unconsumed frames.
-  */
-  if( busy==0 && nLog==nCkpt && nCkpt==nExpected
-   && (unsigned int)(newSalt1 - pW->salt1)==1
-  ){
-    /* Exactly one reset, fully successful, issued by us, and the
-    ** backfilled frame count matches the count present when the caller
-    ** verified that all consumers had caught up.  Continue from the
-    ** new WAL generation. */
+  /* The salt changed.  Trust the rebase only if the hook proved that
+  ** OUR dummy commit performed the reset and no further reset followed
+  ** (salt-1 advanced by exactly one).  Our commit ran under the WRITE
+  ** lock right after verifying the WAL held exactly the nExpected
+  ** already-consumed frames, so its reset recycled only those frames.
+  ** If we only appended (bDidReset false), an external writer could
+  ** have added unconsumed frames after our COMMIT and an external
+  ** reset recycled them -- indistinguishable by salt alone.  A salt
+  ** advance greater than one likewise means unaccounted external
+  ** resets. */
+  if( bDidReset && (unsigned int)(newSalt1 - pW->salt1)==1 ){
+    /* Exactly one reset, issued by our own dummy commit, recycling
+    ** exactly the frames the consumers had already consumed.
+    ** Continue from the new WAL generation. */
     if( p->eVerbose>=2 ){
       infoMsg(p, "watch: checkpoint complete, continuing incrementally");
     }
@@ -1988,8 +2065,8 @@ static int watchCheckpoint(SQLiteRsync *p, WalTail *pW, u64 nExpected){
   ** Frames may have been missed.  Fall back to a full resync. */
   if( rsyncWatchDebug ){
     fprintf(stderr, "ckpt FAIL: busy=%u nLog=%u nCkpt=%u nExpected=%llu "
-            "oldSalt=%08x,%08x newSalt=%08x,%08x diff=%d\n",
-            busy, nLog, nCkpt, (unsigned long long)nExpected,
+            "didReset=%d oldSalt=%08x,%08x newSalt=%08x,%08x diff=%d\n",
+            busy, nLog, nCkpt, (unsigned long long)nExpected, bDidReset,
             pW->salt1, pW->salt2, newSalt1, newSalt2,
             (int)(newSalt1 - pW->salt1));
   }
@@ -2121,6 +2198,10 @@ origin_restart:
       closeDb(p);
       return;
     }
+    /* Let the self-controlled checkpoint's dummy write wait out a
+    ** concurrent user write transaction instead of failing with
+    ** SQLITE_BUSY and forcing a needless full resync. */
+    sqlite3_busy_timeout(p->db, p->watchMs);
     hashRegister(p->db);
     runSql(p, "BEGIN");
     if( p->bWatch ){
@@ -2486,7 +2567,7 @@ origin_restart:
         int bTime = nFrame>0 && (currentTime() - wt.lastCkpt)>=WATCH_CKPT_MS;
         if( (nFrame>=WATCH_CKPT_FRAMES || bTime) && wt.iNext==iEnd ){
           runSql(p, "COMMIT");          /* Release the WAL read pin */
-          wrc = watchCheckpoint(p, &wt, nFrame);
+          wrc = watchCheckpoint(p, &wt, nFrame, szPg);
           if( wrc==1 ) wrc = 0;         /* no reset; keep tailing */
           if( p->nErr==0 && p->nWrErr==0 ){
             if( sqlite3_get_autocommit(p->db) ){
@@ -2780,6 +2861,10 @@ static int runServer(SQLiteRsync *pTemplate, int port){
     close(lfd);
     return 1;
   }
+  /* Let the self-controlled checkpoint's dummy write wait out a
+  ** concurrent user write transaction instead of failing with
+  ** SQLITE_BUSY and forcing a needless full resync. */
+  sqlite3_busy_timeout(p.db, p.watchMs);
   {
     char buf[100];
     runSqlReturnText(&p, buf, "PRAGMA journal_mode");
@@ -2816,7 +2901,7 @@ static int runServer(SQLiteRsync *pTemplate, int port){
     int rc;
     aPoll[0].fd = lfd;
     aPoll[0].events = POLLIN;
-    rc = poll(aPoll, 1, p.watchMs>0 ? p.watchMs : 100);
+    rc = poll(aPoll, 1, p.watchMs);
     if( rc<0 ){
       if( errno==EINTR ) continue;
       fprintf(stderr, "poll: %s\n", strerror(errno));
@@ -2926,7 +3011,7 @@ static int runServer(SQLiteRsync *pTemplate, int port){
       {
         int crc;
         runSql(&p, "COMMIT");
-        crc = watchCheckpoint(&p, &wt, nFrame);
+        crc = watchCheckpoint(&p, &wt, nFrame, szPg);
         if( p.nErr==0 && sqlite3_get_autocommit(p.db) ){
           watchPinWal(&p);
         }
@@ -3730,6 +3815,7 @@ int main(int argc, char const * const *argv){
     if( zHost==0 ) return 1;
     ctx.zOrigin = zHost;   /* informational only */
     ctx.bWatch = 1;
+    if( ctx.watchMs<1 ) ctx.watchMs = 100;
     ctx.bWalOnly = 1;
     if( ctx.iProtocol<3 ) ctx.iProtocol = 3;
     i = runClient(&ctx, zHost, port);
@@ -3737,6 +3823,9 @@ int main(int argc, char const * const *argv){
     return i;
   }
 #endif /* !_WIN32 */
+  /* All remaining modes run originSide() locally or via --origin, which
+  ** uses watchMs as the busy timeout.  Default it like --server does. */
+  if( ctx.watchMs<1 ) ctx.watchMs = 100;
   if( ctx.zOrigin==0 ){
     fprintf(stderr, "missing ORIGIN database filename\n");
     return 1;
