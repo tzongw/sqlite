@@ -1816,30 +1816,6 @@ static void watchPinWal(SQLiteRsync *p){
   runSqlReturnUInt(p, &dummy, "SELECT count(*) FROM sqlite_master");
 }
 
-/* Read the salt pair from the WAL file header of database zDb, without
-** needing an open WalTail.  Return 1 on success, 0 if the WAL is
-** missing or unreadable.  Salts are random and may legitimately be
-** zero, so presence is reported by the return code, not by the values. */
-static int walFileSalt(const char *zDb, unsigned int *pS1, unsigned int *pS2){
-  char *zWal = sqlite3_mprintf("%s-wal", zDb);
-  FILE *f;
-  int rc = 0;
-  *pS1 = *pS2 = 0;
-  if( zWal==0 ) return 0;
-  f = fopen(zWal, "rb");
-  if( f ){
-    unsigned char hdr[24];
-    if( fread(hdr, 1, 24, f)==24 ){
-      *pS1 = walGetU32(hdr+16);
-      *pS2 = walGetU32(hdr+20);
-      rc = 1;
-    }
-    fclose(f);
-  }
-  sqlite3_free(zWal);
-  return rc;
-}
-
 
 /* WAL commit hook used during watchCheckpoint()'s dummy write.  The
 ** nFrame argument is the number of frames in the WAL right after the
@@ -2175,8 +2151,7 @@ static void originSide(SQLiteRsync *p){
   sqlite3_stmt *pInsHash = 0;           /* Record a bad hash */
   char buf[200];
   WalTail wt;                           /* WAL tail state for --watch */
-  unsigned int syncSalt1 = 0, syncSalt2 = 0;  /* WAL salts at sync start */
-  int bSyncWal = 0;                     /* WAL present at sync start */
+  sqlite3_snapshot *pSnap = 0;          /* Snapshot of the full-sync read txn */
 
   memset(&wt, 0, sizeof(wt));
   p->isReplica = 0;
@@ -2204,15 +2179,6 @@ origin_restart:
     sqlite3_busy_timeout(p->db, p->watchMs);
     hashRegister(p->db);
     runSql(p, "BEGIN");
-    if( p->bWatch ){
-      /* Remember the WAL generation at snapshot time.  If the WAL is
-      ** reset while this sync round runs (possible when our read pin
-      ** landed on READ_LOCK(0) because the WAL was empty), commits may
-      ** have been moved into the main database after our snapshot was
-      ** taken; they would be missed by both the snapshot and the tail.
-      ** Detected after the round by comparing salts. */
-      bSyncWal = walFileSalt(p->zOrigin, &syncSalt1, &syncSalt2);
-    }
     if( p->bWalOnly ){
       runSqlReturnText(p, buf, "PRAGMA journal_mode");
       if( sqlite3_stricmp(buf,"wal")!=0 ){
@@ -2446,26 +2412,27 @@ origin_restart:
   }
 
   if( p->bWatch && p->nErr==0 && p->nWrErr==0 && !p->bCommCheck ){
-    /* Verify the WAL generation did not change during the sync round.
-    ** A change means an external reset may have moved post-snapshot
-    ** commits into the main database where neither this snapshot nor
-    ** the WAL tail can see them: redo the full round. */
-    {
-      unsigned int s1 = 0, s2 = 0;
-      int bWalNow = walFileSalt(p->zOrigin, &s1, &s2);
-      if( bWalNow!=bSyncWal || s1!=syncSalt1 || s2!=syncSalt2 ){
-        if( p->pSlot ){
-          rsyncLog("worker[%d]: WAL reset during initial sync, redoing",
-                   p->workerId);
-        }else if( p->eVerbose>=1 ){
-          infoMsg(p, "watch: WAL reset during sync, redoing full round");
-        }
-        runSql(p, "COMMIT");
-        walTailReset(&wt);
-        writeByte(p, ORIGIN_RESYNC);
-        fflush(p->pOut);
-        goto origin_restart;
-      }
+    /* Capture the exact WAL position of the full-sync snapshot before
+    ** releasing the read transaction.  The tail must start right AFTER
+    ** the snapshot's last frame: starting from the beginning of the
+    ** WAL generation would replay pre-snapshot commits over the fresh
+    ** snapshot, transiently mixing old page images with new ones -- a
+    ** state that never existed on the origin.  sqlite3_snapshot_get()
+    ** returns the WalIndexHdr of this read transaction (mxFrame,
+    ** aFrameCksum, aSalt), which is exactly the tail cursor state.
+    ** The snapshot's salts also serve as the generation check for the
+    ** whole sync round: any reset during the round makes them differ
+    ** from the live WAL header, detected below.  Requires
+    ** SQLITE_ENABLE_SNAPSHOT and a non-empty WAL; on failure report
+    ** an error and stop (the failure conditions are persistent, so
+    ** retrying the round would not help). */
+    if( sqlite3_snapshot_get(p->db, "main", &pSnap)!=SQLITE_OK ){
+      pSnap = 0;
+      reportError(p, "cannot get WAL snapshot of origin \"%s\" "
+                  "(requires a non-empty WAL and SQLITE_ENABLE_SNAPSHOT)",
+                  p->zOrigin);
+      runSql(p, "COMMIT");
+      goto origin_done;
     }
     /* Release the initial-sync read snapshot.  In standalone --watch
     ** mode this process then holds its own long-lived WAL read pin and
@@ -2480,6 +2447,53 @@ origin_restart:
       watchPinWal(p);
     }
     wt.lastCkpt = currentTime();
+    /* Seed the tail cursor from the full-sync snapshot so that only
+    ** commits made AFTER the snapshot are replayed.  sqlite3_snapshot
+    ** is a memcpy of the in-memory WalIndexHdr (sqlite3WalSnapshotGet):
+    ** mxFrame (offset 16) and aFrameCksum (offset 24) are in NATIVE
+    ** byte order, but aSalt (offset 32) is stored BIG-ENDIAN even in
+    ** memory (see walRestartHdr), so that sqlite3_snapshot_cmp works.
+    ** aFrameCksum is the running checksum at the snapshot's last
+    ** frame -- exactly the seed walTailScan needs.  The snapshot
+    ** salts must match the live WAL header: a mismatch means the WAL
+    ** was reset during the sync round, so post-snapshot commits may
+    ** have been backfilled into the database file where neither the
+    ** snapshot nor the new WAL generation can see them.  Redo the
+    ** full round in that case. */
+    {
+      const unsigned char *a = (const unsigned char*)pSnap;
+      unsigned int mxFrame, snapSalt1, snapSalt2, ck1, ck2, s1, s2;
+      memcpy(&mxFrame, a+16, 4);
+      memcpy(&ck1, a+24, 4);
+      memcpy(&ck2, a+28, 4);
+      snapSalt1 = walGetU32(a+32);
+      snapSalt2 = walGetU32(a+36);
+      sqlite3_snapshot_free(pSnap);
+      pSnap = 0;
+      if( wt.pWal==0 ) walTailOpen(p, &wt, szPg);
+      if( wt.pWal==0 || walTailReadSalt(&wt, &s1, &s2)!=0
+       || s1!=snapSalt1 || s2!=snapSalt2
+      ){
+        if( p->pSlot ){
+          rsyncLog("worker[%d]: WAL reset during initial sync, redoing",
+                   p->workerId);
+        }else if( p->eVerbose>=1 ){
+          infoMsg(p, "watch: WAL reset during sync, redoing full round");
+        }
+        walTailReset(&wt);
+        writeByte(p, ORIGIN_RESYNC);
+        fflush(p->pOut);
+        goto origin_restart;
+      }
+      wt.salt1 = snapSalt1;
+      wt.salt2 = snapSalt2;
+      wt.s1 = ck1;
+      wt.s2 = ck2;
+      wt.iNext = 32 + (u64)mxFrame*(szPg+24);
+      wt.bValid = 1;
+      wt.iVerified = 0;
+      wt.vS1 = wt.vS2 = 0;
+    }
     if( p->pSlot ){
       rsyncLog("worker[%d]: initial sync complete, tailing WAL", p->workerId);
     }else if( p->eVerbose>=1 ){
@@ -2597,9 +2611,11 @@ watch_resync:
     fflush(p->pOut);
   }
 
+origin_done:
   if( pCkHash ) sqlite3_finalize(pCkHash);
   if( pCkHashN ) sqlite3_finalize(pCkHashN);
   if( pInsHash ) sqlite3_finalize(pInsHash);
+  if( pSnap ) sqlite3_snapshot_free(pSnap);
   walTailReset(&wt);
   sqlite3_free(wt.zWal);
   closeDb(p);
