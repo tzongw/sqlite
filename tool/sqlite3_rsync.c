@@ -2175,8 +2175,8 @@ origin_restart:
     }
     /* Let the self-controlled checkpoint's dummy write wait out a
     ** concurrent user write transaction instead of failing with
-    ** SQLITE_BUSY and forcing a needless full resync. */
-    sqlite3_busy_timeout(p->db, p->watchMs);
+    ** SQLITE_BUSY, which would be fatal to the session. */
+    sqlite3_busy_timeout(p->db, p->watchMs>10000 ? p->watchMs : 10000);
     hashRegister(p->db);
     runSql(p, "BEGIN");
     if( p->bWalOnly ){
@@ -2879,8 +2879,8 @@ static int runServer(SQLiteRsync *pTemplate, int port){
   }
   /* Let the self-controlled checkpoint's dummy write wait out a
   ** concurrent user write transaction instead of failing with
-  ** SQLITE_BUSY and forcing a needless full resync. */
-  sqlite3_busy_timeout(p.db, p.watchMs);
+  ** SQLITE_BUSY, which would be fatal to the session. */
+  sqlite3_busy_timeout(p.db, p.watchMs>10000 ? p.watchMs : 10000);
   {
     char buf[100];
     runSqlReturnText(&p, buf, "PRAGMA journal_mode");
