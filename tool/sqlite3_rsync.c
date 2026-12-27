@@ -1944,12 +1944,17 @@ static int watchCheckpoint(SQLiteRsync *p, WalTail *pW, u64 nExpected,
       if( walLogicalEnd(pW, szPg) != 32 + nExpected*(u64)(szPg+24) ){
         runSql(p, "ROLLBACK");
         if( rsyncWatchDebug ){
-          fprintf(stderr, "ckpt FAIL: frame count changed before dummy "
-                  "write (iVerified=%llu expected=%llu)\n",
+          fprintf(stderr, "ckpt: frame count changed before dummy write "
+                  "(iVerified=%llu expected=%llu), deferring reset\n",
                   (unsigned long long)pW->iVerified,
                   (unsigned long long)(32 + nExpected*(u64)(szPg+24)));
         }
-        return 2;
+        /* The salt is unchanged and no reset occurred: the extra
+        ** frames are still in the WAL and consumers keep tailing
+        ** them from their existing cursors.  Just skip the reset
+        ** this round; the caller re-pins (autocommit after ROLLBACK). */
+        pW->lastCkpt = currentTime();
+        return 1;
       }
     }
     runSqlReturnUInt(p, &uver, "PRAGMA user_version");
