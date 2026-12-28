@@ -2680,6 +2680,15 @@ static int tcpListen(int port){
     close(fd);
     return -1;
   }
+  /* Non-blocking: a connection can be RST'd between poll() reporting
+  ** POLLIN and accept(), leaving the queue empty.  A blocking accept()
+  ** would then hang the main thread (stopping checkpoints) until a
+  ** signal arrives.  Accepted sockets do not inherit O_NONBLOCK. */
+  if( fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK)<0 ){
+    fprintf(stderr, "fcntl: %s\n", strerror(errno));
+    close(fd);
+    return -1;
+  }
   return fd;
 }
 
@@ -2933,6 +2942,8 @@ static int runServer(SQLiteRsync *pTemplate, int port){
     if( aPoll[0].revents & POLLIN ){
       struct sockaddr_in peer;
       socklen_t peerLen = sizeof(peer);
+      /* lfd is non-blocking: EAGAIN (connection RST'd after poll),
+      ** ECONNABORTED, and EINTR are all benign; skip this round. */
       int cfd = accept(lfd, (struct sockaddr*)&peer, &peerLen);
       if( cfd>=0 ){
         int slot = -1;
