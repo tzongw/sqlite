@@ -1156,6 +1156,18 @@ void writeBytes(SQLiteRsync *p, int nByte, const void *pData){
   }
 }
 
+/* Flush buffered output to the wire.  Count a flush failure as a write
+** error: preceding writeByte()/writeUint32() calls may have only filled
+** the stdio buffer, so this can be the first point where a broken
+** connection is detected.
+*/
+static void flushOut(SQLiteRsync *p){
+  if( fflush(p->pOut)!=0 ){
+    logError(p, "failed to flush output\n");
+    p->nWrErr++;
+  }
+}
+
 /* Report an error.
 **
 ** If this happens on the remote side, we send back a *_ERROR
@@ -1177,7 +1189,7 @@ static void reportError(SQLiteRsync *p, const char *zFormat, ...){
     }
     writeUint32(p, nMsg);
     writeBytes(p, nMsg, zMsg);
-    fflush(p->pOut);
+    flushOut(p);
   }else{
     fprintf(stderr, "%s\n", zMsg);
   }
@@ -1206,7 +1218,7 @@ static void infoMsg(SQLiteRsync *p, const char *zFormat, ...){
     }
     writeUint32(p, nMsg);
     writeBytes(p, nMsg, zMsg);
-    fflush(p->pOut);
+    flushOut(p);
   }else{
     printf("%s\n", zMsg);
   }
@@ -2130,7 +2142,7 @@ static void originPushRound(
   }
   writeByte(p, ORIGIN_TXN);
   writeUint32(p, nTruncate);
-  fflush(p->pOut);
+  flushOut(p);
   if( p->zDebugFile ){
     debugMessage(p, "-> ORIGIN_TXN %u (watch, %u pages)\n", nTruncate, nPg);
   }
@@ -2164,7 +2176,7 @@ static void originSide(SQLiteRsync *p){
     infoMsg(p, "origin  zOrigin=%Q zReplica=%Q isRemote=%d protocol=%d",
                p->zOrigin, p->zReplica, p->isRemote, p->iProtocol);
     writeByte(p, ORIGIN_END);
-    fflush(p->pOut);
+    flushOut(p);
   }
 
 origin_restart:
@@ -2211,7 +2223,7 @@ origin_restart:
       writeByte(p, p->iProtocol);
       writePow2(p, szPg);
       writeUint32(p, nPage);
-      fflush(p->pOut);
+      flushOut(p);
       if( p->zDebugFile ){
         debugMessage(p, "-> ORIGIN_BEGIN %u %u %u\n", p->iProtocol,szPg,nPage);
       }
@@ -2239,7 +2251,7 @@ origin_restart:
           writeByte(p, p->iProtocol);
           writePow2(p, p->szPage);
           writeUint32(p, p->nPage);
-          fflush(p->pOut);
+          flushOut(p);
           if( p->zDebugFile ){
             debugMessage(p, "-> ORIGIN_BEGIN %d %d %u\n", p->iProtocol,
                          p->szPage, p->nPage);
@@ -2398,7 +2410,7 @@ origin_restart:
             writeByte(p, ORIGIN_END);
           }
         }
-        fflush(p->pOut);
+        flushOut(p);
         break;
       }
       default: {
@@ -2487,7 +2499,7 @@ origin_restart:
         }
         walTailReset(&wt);
         writeByte(p, ORIGIN_RESYNC);
-        fflush(p->pOut);
+        flushOut(p);
         goto origin_restart;
       }
       wt.salt1 = snapSalt1;
@@ -2605,7 +2617,7 @@ watch_resync:
         }
         walTailReset(&wt);
         writeByte(p, ORIGIN_RESYNC);
-        fflush(p->pOut);
+        flushOut(p);
         if( p->zDebugFile ) debugMessage(p, "-> ORIGIN_RESYNC\n");
         if( p->nErr || p->nWrErr ) break;
         goto origin_restart;
@@ -2613,7 +2625,7 @@ watch_resync:
     }
     }
     writeByte(p, ORIGIN_END);
-    fflush(p->pOut);
+    flushOut(p);
   }
 
 origin_done:
@@ -3179,7 +3191,7 @@ static void sendHashMessages(
   sqlite3_finalize(pStmt);
   runSql(p, "DELETE FROM sendHash");
   writeByte(p, REPLICA_READY);
-  fflush(p->pOut);
+  flushOut(p);
   p->nRound++;
   if( p->zDebugFile ) debugMessage(p, "-> REPLICA_READY\n", iHash);
 }
@@ -3277,7 +3289,7 @@ static void replicaSide(SQLiteRsync *p){
     infoMsg(p, "replica zOrigin=%Q zReplica=%Q isRemote=%d protocol=%d",
                p->zOrigin, p->zReplica, p->isRemote, p->iProtocol);
     writeByte(p, REPLICA_END);
-    fflush(p->pOut);
+    flushOut(p);
   }
   if( p->iProtocol<=0 ) p->iProtocol = PROTOCOL_VERSION;
 
@@ -3322,7 +3334,7 @@ static void replicaSide(SQLiteRsync *p){
           ** a new ORIGIN_BEGIN with a reduced protocol version. */
           writeByte(p, REPLICA_BEGIN);
           writeByte(p, p->iProtocol);
-          fflush(p->pOut);
+          flushOut(p);
           if( p->zDebugFile ){
             debugMessage(p, "-> REPLICA_BEGIN %u\n", p->iProtocol);
           }
