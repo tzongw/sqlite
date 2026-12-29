@@ -3021,14 +3021,6 @@ static int runServer(SQLiteRsync *pTemplate, int port){
       ** generations remain in the file and must not be counted. */
       iEnd = walLogicalEnd(&wt, szPg);
       nFrame = (iEnd-32)/(szPg+24);
-      /* No lock upgrade is needed here.  Even if our read pin landed on
-      ** READ_LOCK(0) (WAL empty at pin time), holding it blocks external
-      ** checkpoints from acquiring the exclusive READ_LOCK(0) needed to
-      ** backfill, which keeps nBackfill < mxFrame and thus prevents any
-      ** reset.  So a held lock-0 pin protects against frame loss just
-      ** like a 1..4 pin.  The only place a 1..4 pin is required is the
-      ** re-pin right after our own checkpoint (WAL fully backfilled),
-      ** which watchCheckpoint handles via the dummy write. */
       bTime = nFrame>0 && (currentTime()-lastCkpt)>=WATCH_CKPT_MS;
       if( nFrame<WATCH_CKPT_FRAMES && !bTime ) continue;
       pthread_mutex_lock(&srvMutex);
