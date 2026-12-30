@@ -2529,15 +2529,30 @@ origin_restart:
       int wrc;
       rsyncSleep(p->watchMs);
       if( rsyncStopFlag ) break;
-      /* Detect client disconnect even when idle (no new frames to send,
-      ** so no write would otherwise reveal the closed socket).  The
-      ** replica never sends unsolicited data during the tail phase, so
-      ** any readable byte or EOF means the client went away. */
+      /* Detect peer disconnect even when idle (no new frames to send,
+      ** so no write would otherwise reveal the closed connection).
+      ** The replica never sends unsolicited data during the tail
+      ** phase, so any readable byte or EOF means the peer went away.
+      ** poll() works uniformly on sockets (TCP mode) and pipes
+      ** (ssh/local subprocess); recv() would fail with ENOTSOCK on
+      ** a pipe. */
       {
-        char probe;
-        ssize_t r = recv(fileno(p->pIn), &probe, 1, MSG_PEEK|MSG_DONTWAIT);
-        if( r==0 || (r<0 && errno!=EAGAIN && errno!=EWOULDBLOCK) ){
-          break;   /* client disconnected */
+        struct pollfd probeFd;
+        probeFd.fd = fileno(p->pIn);
+        probeFd.events = POLLIN;
+        probeFd.revents = 0;
+        if( poll(&probeFd, 1, 0)>0 ){
+          char probe;
+          if( probeFd.revents & (POLLHUP|POLLERR|POLLNVAL) ){
+            break;   /* peer disconnected */
+          }
+          /* POLLIN: EOF or an unsolicited byte.  read() is safe here:
+          ** poll() reported readiness so it will not block, and the
+          ** replica sends nothing during the tail phase, so consuming
+          ** a byte cannot disturb protocol parsing. */
+          if( read(probeFd.fd, &probe, 1)<=0 ){
+            break;   /* EOF or error: peer went away */
+          }
         }
       }
       if( p->pSlot ){
