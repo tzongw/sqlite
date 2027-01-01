@@ -2953,7 +2953,7 @@ static int runServer(SQLiteRsync *pTemplate, int port){
   rsyncLog("server: listening on port %d, origin %s, interval %dms",
            port, p.zOrigin, p.watchMs);
 
-  while( !rsyncStopFlag ){
+  while( !rsyncStopFlag && p.nErr==0 ){
     struct pollfd aPoll[1];
     int rc;
     aPoll[0].fd = lfd;
@@ -3096,8 +3096,12 @@ static int runServer(SQLiteRsync *pTemplate, int port){
     }
   }
 
-  /* Shutdown: wait for workers to notice rsyncStopFlag and exit. */
-  rsyncLog("server: shutting down");
+  /* Shutdown: wait for workers to notice rsyncStopFlag and exit.
+  ** Set the flag here too: on an error exit (p.nErr>0) the workers'
+  ** own contexts have no error, so without this they would keep
+  ** running and the joins below would block forever. */
+  rsyncStopFlag = 1;
+  rsyncLog("server: shutting down%s", p.nErr ? " (error)" : "");
   close(lfd);
   for(i=0; i<(int)(sizeof(aThread)/sizeof(aThread[0])); i++){
     if( aThread[i].inUse ){
@@ -3107,7 +3111,7 @@ static int runServer(SQLiteRsync *pTemplate, int port){
   walTailReset(&wt);
   sqlite3_free(wt.zWal);
   closeDb(&p);
-  return 0;
+  return p.nErr ? 1 : 0;
 }
 
 static void replicaSide(SQLiteRsync *p);   /* Forward reference */
