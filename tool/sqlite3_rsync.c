@@ -2974,7 +2974,13 @@ static int runServer(SQLiteRsync *pTemplate, int port){
       int cfd = accept(lfd, (struct sockaddr*)&peer, &peerLen);
       if( cfd>=0 ){
         int slot = -1;
+        int yes = 1;
         WorkerArg *pArg;
+        /* Disable Nagle on the sending side: small ORIGIN_TXN tails
+        ** would otherwise wait for a delayed ACK (~40ms), adding
+        ** latency to every small commit pushed in watch mode.
+        ** The client sets this on its own socket in tcpConnect(). */
+        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
         pthread_mutex_lock(&srvMutex);
         for(i=0; i<(int)(sizeof(aThread)/sizeof(aThread[0])); i++){
           if( aThread[i].inUse && aThread[i].done ){
